@@ -349,6 +349,82 @@ auto fastx_filter_header(fastx_handle input_handle, HeaderTruncation const trunc
 }
 
 
+
+/* Skip the lines that may come before the first record of a FASTA file:
+   comment lines starting with ';' (the original Pearson/Lipman FASTA
+   comment convention, used for example by FAIR-bioHeaders to carry
+   file-level metadata), and blank lines (LF or CRLF) mixed in with them.
+   The block must start with a comment line: an input whose first line is
+   blank is still not recognized as FASTA. This works on the
+   decompressed file buffer, so plain, compressed and piped input behave
+   alike and nothing has to be rewound; lines of any length are handled,
+   as they are consumed in buffer-sized fragments. Only the lines before
+   the first record are affected: once a header has been read, a ';' line
+   is sequence data, as before.
+
+   Returns false if a lone carriage return (one not followed by a line
+   feed) was found, which is not a blank line; the caller then rejects the
+   input. On success, the number of unread bytes left in the buffer (0 at
+   end of input) is stored in 'rest' and the number of lines skipped is
+   added to 'lines_skipped'. */
+auto fastx_skip_leading_comments(fastx_handle input_handle,
+                                 uint64_t & rest,
+                                 uint64_t & lines_skipped) -> bool
+{
+  rest = fastx_file_fill_buffer(input_handle);
+  while (rest > 0)
+    {
+      auto const first = input_handle->file_buffer.peek();
+      if (first == ';')
+        {
+          /* comment line: consume it up to and including its line feed */
+          auto line_complete = false;
+          while (not line_complete)
+            {
+              auto const fragment = scan_line_fragment(input_handle);
+              consume_fragment(input_handle, fragment);
+              line_complete = fragment.has_newline;
+              if (not line_complete)
+                {
+                  rest = fastx_file_fill_buffer(input_handle);
+                  if (rest == 0)
+                    {
+                      return true;  // comment line ends the input
+                    }
+                }
+            }
+        }
+      else if (lines_skipped == 0)
+        {
+          return true;  // no comment line yet: nothing else is skipped
+        }
+      else if (first == '\r')
+        {
+          /* blank CRLF line: the CR must be followed by a LF */
+          ++input_handle->file_buffer.position;
+          rest = fastx_file_fill_buffer(input_handle);
+          if ((rest == 0) or (input_handle->file_buffer.peek() != '\n'))
+            {
+              return false;
+            }
+          ++input_handle->file_buffer.position;
+        }
+      else if (first == '\n')
+        {
+          /* blank LF line */
+          ++input_handle->file_buffer.position;
+        }
+      else
+        {
+          return true;  // start of the first record (or not a sequence file)
+        }
+      ++lines_skipped;
+      rest = fastx_file_fill_buffer(input_handle);
+    }
+  return true;
+}
+
+
 auto fastx_open(char const * filename, struct Parameters const & parameters) -> std::unique_ptr<fastx_s>
 {
   // Held in a unique_ptr so any fatal() below frees the partially-built handle
@@ -555,26 +631,37 @@ auto fastx_open(char const * filename, struct Parameters const & parameters) -> 
 
   /* start filling up file buffer */
 
-  auto const rest = fastx_file_fill_buffer(input_handle.get());
+  /* skip any ';' comment lines and blank lines before the first FASTA
+     record, then examine the first char and see if it is > or @ */
 
-  /* examine first char and see if it starts with > or @ */
+  uint64_t rest = 0;
+  uint64_t lines_skipped = 0;
+  auto const leading_lines_valid =
+    fastx_skip_leading_comments(input_handle.get(), rest, lines_skipped);
 
   input_handle->is_empty = true;
   input_handle->is_fastq = false;
 
-  if (rest > 0)
+  if ((rest > 0) or not leading_lines_valid)
     {
       input_handle->is_empty = false;
 
       auto filetype = 0;
-      auto const * first = input_handle->file_buffer.data();
+      auto const * first = input_handle->file_buffer.data()
+        + input_handle->file_buffer.position;
 
-      if (*first == '>')
+      if (not leading_lines_valid)
+        {
+          /* a lone carriage return: not a blank line */
+        }
+      else if (*first == '>')
         {
           filetype = 1;
         }
-      else if (*first == '@')
+      else if ((*first == '@') and (lines_skipped == 0))
         {
+          /* comment and blank lines are a FASTA convention: a FASTQ
+             file must start with '@' */
           filetype = 2;
           input_handle->is_fastq = true;
         }
@@ -588,7 +675,7 @@ auto fastx_open(char const * filename, struct Parameters const & parameters) -> 
           std::fclose(input_handle->fp);
           input_handle->fp = nullptr;
 
-          if (rest >= magic_gzip.size())
+          if ((lines_skipped == 0) and (rest >= magic_gzip.size()))
             {
               /* a pipe other than stdin (process substitution, a named
                  FIFO) is always read as plain data, so telling the user
@@ -632,8 +719,9 @@ auto fastx_open(char const * filename, struct Parameters const & parameters) -> 
 
   input_handle->stripped_all = 0;
 
-  input_handle->lineno = 1;
-  input_handle->lineno_start = 1;
+  /* line numbers in messages count the skipped leading lines */
+  input_handle->lineno = 1 + lines_skipped;
+  input_handle->lineno_start = 1 + lines_skipped;
   input_handle->seqno = -1;
 
   assert(input_handle != nullptr);
