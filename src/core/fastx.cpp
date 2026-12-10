@@ -114,6 +114,48 @@ auto has_magic(char const * const first_bytes, Magic const & magic) -> bool
                     [](unsigned char const expected, char const actual) -> bool
                     { return expected == static_cast<unsigned char>(actual); });
 }
+
+
+/* Does this fragment of a comment line hold a lone carriage return, one
+   that is not followed by a line feed? A CR that is the last byte of the
+   fragment is decided by the first byte of the next one: 'pending_cr'
+   carries it over, and is left set if the fragment ends with a CR. */
+auto has_lone_carriage_return(View<char> const fragment, bool & pending_cr) -> bool
+{
+  auto const * cursor = fragment.data();
+  auto remaining = fragment.size();
+  if (pending_cr and (remaining > 0))
+    {
+      if (*cursor != '\n')
+        {
+          return true;
+        }
+      pending_cr = false;
+    }
+  while (remaining > 0)
+    {
+      auto const * const carriage_return =
+        static_cast<char const *>(std::memchr(cursor, '\r', remaining));
+      if (carriage_return == nullptr)
+        {
+          return false;
+        }
+      auto const offset =
+        static_cast<std::size_t>(std::distance(cursor, carriage_return)) + 1;
+      if (offset == remaining)
+        {
+          pending_cr = true;  // decided by the next fragment
+          return false;
+        }
+      if (carriage_return[1] != '\n')
+        {
+          return true;
+        }
+      cursor = std::next(carriage_return);
+      remaining -= offset;
+    }
+  return false;
+}
 }  // anonymous namespace
 
 
@@ -363,8 +405,8 @@ auto fastx_filter_header(fastx_handle input_handle, HeaderTruncation const trunc
    is sequence data, as before.
 
    Returns false if a lone carriage return (one not followed by a line
-   feed) was found, which is not a blank line; the caller then rejects the
-   input. On success, the number of unread bytes left in the buffer (0 at
+   feed) was found, in a comment line or in place of a blank line; the
+   caller then rejects the input, as it did before comments were skipped. On success, the number of unread bytes left in the buffer (0 at
    end of input) is stored in 'rest' and the number of lines skipped is
    added to 'lines_skipped'. */
 auto fastx_skip_leading_comments(fastx_handle input_handle,
@@ -377,11 +419,20 @@ auto fastx_skip_leading_comments(fastx_handle input_handle,
       auto const first = input_handle->file_buffer.peek();
       if (first == ';')
         {
-          /* comment line: consume it up to and including its line feed */
+          /* comment line: consume it up to and including its line feed.
+             A lone CR in it means the file does not use LF or CRLF line
+             ends (classic Mac OS files end lines with CR alone), so the
+             line ends are not trusted: the input is rejected rather than
+             read as one long comment and taken as empty. */
           auto line_complete = false;
+          auto pending_cr = false;
           while (not line_complete)
             {
               auto const fragment = scan_line_fragment(input_handle);
+              if (has_lone_carriage_return(fragment.view, pending_cr))
+                {
+                  return false;
+                }
               consume_fragment(input_handle, fragment);
               line_complete = fragment.has_newline;
               if (not line_complete)
@@ -389,7 +440,9 @@ auto fastx_skip_leading_comments(fastx_handle input_handle,
                   rest = fastx_file_fill_buffer(input_handle);
                   if (rest == 0)
                     {
-                      return true;  // comment line ends the input
+                      /* comment line ends the input, unless its last
+                         byte is a lone CR */
+                      return not pending_cr;
                     }
                 }
             }
