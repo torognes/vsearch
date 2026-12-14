@@ -17,13 +17,14 @@ In fasta files, each entry consists of a *header* line and one or more
 ACGTURYSWKMDBHVN...
 ```
 
-Lines starting with ';' before the first entry are comments and are
-skipped (the comment lines of the original FASTA format, used for
-instance by FAIR-bioHeaders to store file-level metadata). Blank lines
-mixed in with these comment lines are skipped too, but the file must
-not start with a blank line. After the first header, lines starting
-with ';' are not comments. A FASTQ file cannot start with comment
-lines.
+Lines starting with ';' are comments and are skipped, before the
+first entry and inside entries (the comment lines of the original
+FASTA format, used for instance by FAIR-bioHeaders to store file-level
+metadata). Blank lines mixed in with the comment lines before the
+first entry are skipped too, but the file must not start with a blank
+line. A ';' that does not start a line is not a comment. FASTQ files
+have no comment lines (a quality line may start with ';'), and a FASTQ
+file preceded by comment lines is rejected.
 
 ## Header
 

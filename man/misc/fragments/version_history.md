@@ -31,6 +31,11 @@
       multithreaded commands use all available cores by default. Their
       results, and the order in which they are written, are identical
       whatever the number of threads (issue #118).
+    - add: in fasta input, lines starting with ';' (the comment lines
+      of the original FASTA format, used for instance by FAIR-bioHeaders
+      for file-level metadata) are skipped, before the first record
+      (such files were rejected) and inside records (the line was read
+      as sequence, the ';' stripped with a warning) (issue #662).
     - change: `--uchime_ref` now writes its results in the order of the
       queries, whatever the number of threads. Previously the order of
       the entries could vary from run to run with more than one thread;
