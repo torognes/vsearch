@@ -156,7 +156,7 @@ jobs:
     # running the tests catches that.
     #
     # run_legacy_gcc.sh is the local equivalent of this job.
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
 
     strategy:
@@ -170,6 +170,16 @@ jobs:
         # 3.81, Debian 7 wheezy -- published as schema 2. gcc:4.9 is already
         # a v2 manifest list and needs no pin. Do not "tidy" this back.
         gcc: [ "4.8.5", "4.9" ]
+        # ubuntu-latest moved to 26.04 in November 2026, and its Docker
+        # cannot unpack gcc:4.8.5: the pull fails with exit 125, "failed to
+        # extract layer ... content digest sha256:47994b92... not found",
+        # although the registry serves that blob. The image (a schema 1
+        # conversion) lists the same empty layer three times, the likely
+        # trigger. GCC 4.8.5 alone stays on 24.04; GCC 4.9 keeps the newest
+        # runner.
+        include:
+          - { gcc: "4.8.5", runner: ubuntu-24.04 }
+          - { gcc: "4.9",   runner: ubuntu-latest }
 
     name: linux-gcc-legacy (GCC ${{ matrix.gcc }})
 
