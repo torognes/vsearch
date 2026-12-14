@@ -147,6 +147,12 @@
       value now takes the default of the matching command: 2.0, 16.0
       for `uchime3_denovo` and 1.0 for `chimeras_denovo` (library API
       version 0.32.1, issue #660).
+    - fix: library users could pass uchime scoring options the command
+      line rejects (`opt_xn` <= 1, `opt_dn` <= 0, and `opt_mindiffs`,
+      `opt_mindiv` or `opt_minh` <= 0 outside `uchime2_denovo` and
+      `uchime3_denovo`); with `opt_dn` = 0 the h-score could divide by
+      zero. The chimera detection entry points now reject them with the
+      command line's messages (library API version 0.32.2).
     - fix: a `VsearchSession` whose configuration was rejected left its
       thread in the mode where errors throw an exception, so a later
       error outside any session threw instead of stopping vsearch.

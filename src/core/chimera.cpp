@@ -3691,6 +3691,50 @@ static auto chimera_detection_parameters(struct Parameters const & parameters,
 }
 
 
+auto chimera_validate_parameters(struct Parameters const & parameters,
+                                 ChimeraMode const mode) -> void
+{
+  /* lower bounds, all exclusive: --xn weights the 'no' votes and must
+     outweigh a 'yes' vote; --dn is the pseudo-count added to the 'no' votes
+     in the denominator of the h-score, which 0 would let reach 0 */
+  static constexpr auto xn_lower_bound = 1.0;
+  static constexpr auto dn_lower_bound = 0.0;
+  static constexpr auto mindiffs_lower_bound = 0;
+  static constexpr auto mindiv_lower_bound = 0.0;
+  static constexpr auto minh_lower_bound = 0.0;
+
+  if (parameters.opt_xn <= xn_lower_bound)
+    {
+      fatal("Argument to --xn must be > 1");
+    }
+
+  if (parameters.opt_dn <= dn_lower_bound)
+    {
+      fatal("Argument to --dn must be > 0");
+    }
+
+  if ((mode == ChimeraMode::uchime2_denovo) or (mode == ChimeraMode::uchime3_denovo))
+    {
+      return;
+    }
+
+  if (parameters.opt_mindiffs <= mindiffs_lower_bound)
+    {
+      fatal("Argument to --mindiffs must be > 0");
+    }
+
+  if (parameters.opt_mindiv <= mindiv_lower_bound)
+    {
+      fatal("Argument to --mindiv must be > 0");
+    }
+
+  if (parameters.opt_minh <= minh_lower_bound)
+    {
+      fatal("Argument to --minh must be > 0");
+    }
+}
+
+
 auto chimera_session_init(struct Parameters const & /*parameters*/) -> void
 {
   /* Session-level initialization for chimera detection. Formerly overwrote the
@@ -3721,6 +3765,10 @@ auto chimera_detect_thread_init(struct chimera_info_s * ci, struct Parameters co
      it through ci->parameters (E1). tophits sizes the per-part minheaps; it is
      derived from those options here rather than read from a shared file-static
      (E4). */
+  /* the command line checked these values already (cli.cc); a library
+     caller reaches detection only through here, chimera_detect_init() and
+     chimera_detect_batch() included */
+  chimera_validate_parameters(parameters, mode);
   ci->detection_parameters = chimera_detection_parameters(parameters, mode);
   int const tophits = static_cast<int>(ci->detection_parameters.opt_maxaccepts +
                                        ci->detection_parameters.opt_maxrejects);
