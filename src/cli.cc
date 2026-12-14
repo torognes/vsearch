@@ -63,7 +63,7 @@
 #include "parameters.hpp"  // parameters_resolve_derived, parameters_validate, validate_thread_count, QualityOrigin, fastq_output_offset, resolve_fastq_qmaxout
 #include "os/system.hpp"  // system_get_available_cores
 #include "core/buffer_headroom.hpp"  // buffer_headroom
-#include "core/chimera.hpp"  // abskew_minimum, abskew_default*
+#include "core/chimera.hpp"  // abskew_minimum, abskew_default*, ChimeraMode, chimera_validate_parameters
 #include "core/identity_definition.hpp"  // IdentityDefinition
 #include "core/mask.hpp"  // Masking
 #include "utils/decimal_digits.hpp"  // decimal::Buffer, decimal::to_decimal
@@ -4906,6 +4906,28 @@ namespace {
       }
   }
 
+
+  /* the detection algorithm a chimera command runs (see commands/uchime*.cpp
+     and commands/chimeras_denovo.cpp) */
+  auto chimera_mode(Command const command) -> ChimeraMode
+  {
+    assert(is_chimera_command(command));
+    switch (command)
+      {
+      case Command::uchime_ref:
+        return ChimeraMode::uchime_ref;
+      case Command::uchime_denovo:
+        return ChimeraMode::uchime_denovo;
+      case Command::uchime2_denovo:
+        return ChimeraMode::uchime2_denovo;
+      case Command::uchime3_denovo:
+        return ChimeraMode::uchime3_denovo;
+      case Command::chimeras_denovo:
+      default:
+        return ChimeraMode::chimeras_denovo;
+      }
+  }
+
   /* The four clustering commands, all served by core/cluster.cpp. */
   auto is_clustering_command(Command const command) -> bool
   {
@@ -5652,33 +5674,7 @@ namespace {
         fatal("Argument to --abskew must be >= 1.0");
       }
 
-    if (parameters.opt_xn <= 1.0)
-      {
-        fatal("Argument to --xn must be > 1");
-      }
-
-    if (parameters.opt_dn <= 0.0)
-      {
-        fatal("Argument to --dn must be > 0");
-      }
-
-    if ((command != Command::uchime2_denovo) and (command != Command::uchime3_denovo))
-      {
-        if (parameters.opt_mindiffs <= 0)
-          {
-            fatal("Argument to --mindiffs must be > 0");
-          }
-
-        if (parameters.opt_mindiv <= 0.0)
-          {
-            fatal("Argument to --mindiv must be > 0");
-          }
-
-        if (parameters.opt_minh <= 0.0)
-          {
-            fatal("Argument to --minh must be > 0");
-          }
-      }
+    chimera_validate_parameters(parameters, chimera_mode(command));
   }
 
 

@@ -121,6 +121,15 @@ inline auto default_abskew(ChimeraMode const mode) noexcept -> double {
     }
 }
 
+/* Range checks of the uchime scoring options: --xn and --dn, and also
+   --mindiffs, --mindiv and --minh in the modes that read them (all but
+   uchime2_denovo and uchime3_denovo). Shared by the command line (cli.cc) and
+   the library (chimera_detect_thread_init), which has no other check of these
+   values. Not noexcept: an out-of-range value is fatal(), which throws in a
+   library session. */
+auto chimera_validate_parameters(struct Parameters const & parameters,
+                                 ChimeraMode mode) -> void;
+
 /* Result of chimera detection for a single query.
    Fields match vsearch's --uchimeout 18-column format.
    For non-chimeric results (flag='N'), only query_label and flag are
