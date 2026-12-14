@@ -160,17 +160,21 @@ jobs:
 
 
   cross-build:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.target.runner }}
     timeout-minutes: 20
 
     strategy:
       fail-fast: false
       matrix:
+        # ubuntu-latest moved to 26.04 in November 2026, and 26.04 no longer
+        # ships g++-mips64el-linux-gnuabi64 ("Unable to locate package"), so
+        # mips64el alone stays on 24.04. The release asset is not affected:
+        # release-binaries.yml builds it in debian:11.
         target:
-          - { name: linux-aarch64,  host: aarch64-linux-gnu,      pkgs: "g++-aarch64-linux-gnu libsimde-dev" }
-          - { name: linux-mips64el, host: mips64el-linux-gnuabi64, pkgs: "g++-mips64el-linux-gnuabi64 libsimde-dev" }
-          - { name: linux-ppc64le,  host: powerpc64le-linux-gnu,  pkgs: "g++-powerpc64le-linux-gnu libsimde-dev" }
-          - { name: linux-riscv64,  host: riscv64-linux-gnu,      pkgs: "g++-riscv64-linux-gnu libsimde-dev" }
+          - { name: linux-aarch64,  host: aarch64-linux-gnu,       runner: ubuntu-latest, pkgs: "g++-aarch64-linux-gnu libsimde-dev" }
+          - { name: linux-mips64el, host: mips64el-linux-gnuabi64, runner: ubuntu-24.04,  pkgs: "g++-mips64el-linux-gnuabi64 libsimde-dev" }
+          - { name: linux-ppc64le,  host: powerpc64le-linux-gnu,   runner: ubuntu-latest, pkgs: "g++-powerpc64le-linux-gnu libsimde-dev" }
+          - { name: linux-riscv64,  host: riscv64-linux-gnu,       runner: ubuntu-latest, pkgs: "g++-riscv64-linux-gnu libsimde-dev" }
 
     name: cross-build (${{ matrix.target.name }})
 
