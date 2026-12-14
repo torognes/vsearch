@@ -3679,7 +3679,13 @@ static auto chimera_detection_parameters(struct Parameters const & parameters,
     {
       detection.opt_self = true;
       detection.opt_selfid = true;
-      detection.opt_maxsizeratio = 1.0 / parameters.opt_abskew;
+      /* a library caller may leave opt_abskew unset (0.0): use the default
+         of the matching command, as the command line does (cli.cc rejects
+         values below abskew_minimum, so this never fires there) */
+      auto const abskew = (parameters.opt_abskew < abskew_minimum) ?
+        default_abskew(mode) : parameters.opt_abskew;
+      assert(abskew >= abskew_minimum);
+      detection.opt_maxsizeratio = 1.0 / abskew;
     }
   return detection;
 }

@@ -63,6 +63,7 @@
 #include "parameters.hpp"  // parameters_resolve_derived, parameters_validate, validate_thread_count, QualityOrigin, fastq_output_offset, resolve_fastq_qmaxout
 #include "os/system.hpp"  // system_get_available_cores
 #include "core/buffer_headroom.hpp"  // buffer_headroom
+#include "core/chimera.hpp"  // abskew_minimum, abskew_default*
 #include "core/identity_definition.hpp"  // IdentityDefinition
 #include "core/mask.hpp"  // Masking
 #include "utils/decimal_digits.hpp"  // decimal::Buffer, decimal::to_decimal
@@ -5531,15 +5532,15 @@ namespace {
       {
         if (command == Command::chimeras_denovo)
           {
-            parameters.opt_abskew = 1.0;
+            parameters.opt_abskew = abskew_default_chimeras_denovo;
           }
         else if (command == Command::uchime3_denovo)
           {
-            parameters.opt_abskew = 16.0;
+            parameters.opt_abskew = abskew_default_uchime3;
           }
         else
           {
-            parameters.opt_abskew = 2.0;
+            parameters.opt_abskew = abskew_default;
           }
       }
 
@@ -5646,7 +5647,7 @@ namespace {
         fatal("Database filename not specified with --db");
       }
 
-    if (parameters.opt_abskew < 1.0)
+    if (parameters.opt_abskew < abskew_minimum)
       {
         fatal("Argument to --abskew must be >= 1.0");
       }
