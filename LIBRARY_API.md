@@ -685,7 +685,7 @@ cluster_session_free(cs);
 | `opt_id` | `double` | 0.0 | Identity threshold for cluster membership. |
 | `opt_strand` | `bool` | `false` | `false` = plus strand only, `true` = both strands. |
 | `opt_maxaccepts` | `int64_t` | 1 | Accepts before stopping search. |
-| `opt_maxrejects` | `int64_t` | 32 | Rejects before stopping search. |
+| `opt_maxrejects` | `int64_t` | 32 | Rejects before stopping search. The library default is that of `--cluster_size`; `--cluster_fast` uses 8, so set 8 to reproduce a `--cluster_fast` run. |
 
 ### Functions
 
