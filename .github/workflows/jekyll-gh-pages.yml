@@ -242,6 +242,10 @@ jobs:
         if: needs.versions.outputs.any == 'true'
         run: |
           set -euo pipefail
+          # jekyll-build-pages runs in a container as root, so the _site
+          # it just wrote is root-owned and mkdir below is refused
+          # ("mkdir: Permission denied"). Hand it back to the runner first.
+          sudo chown -R "$(id -u):$(id -g)" _site
           for folder in ./archived/archived-* ; do
             tag="${folder##*/archived-}"
             mkdir -p "_site/${tag}"
