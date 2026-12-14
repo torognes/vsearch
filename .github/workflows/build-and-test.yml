@@ -93,6 +93,47 @@ jobs:
         make -C api_examples SANITIZE=1 test
 
 
+  # libc++ with its ABI v2 iterator layout, as Emscripten 6 ships it: there
+  # std::array's iterator is a class (std::__wrap_iter), not a raw pointer,
+  # so holding a std algorithm result in an `auto *` does not compile
+  # (issue #659). The macOS jobs use libc++ too, but with the default ABI,
+  # where that iterator is still a pointer: only this job sees the class.
+  linux-libcxx-abi2:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v6
+
+    - name: Install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y clang libc++-dev libc++abi-dev libbz2-dev zlib1g-dev
+
+    # The probe fails if the flags do not make std::array's iterator a class
+    # (a libc++ that ignores the macro would turn this job into a plain
+    # libc++ build that cannot catch issue #659).
+    - name: Check that the flags select the class iterator
+      run: |
+        printf '#include <array>\n#include <type_traits>\nstatic_assert(not std::is_pointer<std::array<int, 1>::iterator>::value, "std::array iterator is a pointer");\nauto main() -> int { return 0; }\n' | \
+          clang++ -std=c++11 -stdlib=libc++ -D_LIBCPP_ABI_USE_WRAP_ITER_IN_STD_ARRAY -x c++ -fsyntax-only -
+
+    - name: Build
+      run: |
+        make clean
+        make -j$(nproc) CXX=clang++ CXXFLAGS="-stdlib=libc++ -D_LIBCPP_ABI_USE_WRAP_ITER_IN_STD_ARRAY"
+        ldd bin/vsearch | grep -q 'libc++'
+        bin/vsearch -v
+
+    - name: Run tests
+      run: |
+        export PATH=$PWD/bin:$PATH
+        git clone --depth 1 --branch ${{ github.event_name == 'pull_request' && github.base_ref || github.ref_name }} https://github.com/frederic-mahe/vsearch-tests
+        cd vsearch-tests
+        bash ./run_all_tests.sh
+
+
   linux-gcc-legacy:
     # Guard the oldest supported compilers. Their images are long-EOL Debian
     # releases -- jessie for GCC 4.9, wheezy for GCC 4.8 -- whose glibc (2.19
