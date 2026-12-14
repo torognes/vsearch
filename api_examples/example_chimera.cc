@@ -228,6 +228,109 @@ static int run_batch_tests()
 }
 
 
+/* Flags of every query, de novo mode `mode`, against references of
+   abundance `ref_abundance`, each query given abundance `query_abundance`.
+   `abskew` 0.0 leaves opt_abskew unset, as a library caller does. */
+static std::string denovo_flags(ChimeraMode const mode,
+                                double const abskew,
+                                int64_t const ref_abundance,
+                                int64_t const query_abundance)
+{
+  struct Parameters parameters;
+  parameters.opt_wordlength = 8;
+  parameters.opt_threads = 1;
+  if (abskew > 0.0)
+    {
+      parameters.opt_abskew = abskew;
+    }
+  VsearchSession const session(parameters);
+
+  std::vector<std::string> ref_labels, ref_seqs;
+  read_fasta("data/chimera_ref.fasta", ref_labels, ref_seqs);
+
+  Database db;
+  db.init();
+  for (size_t i = 0; i < ref_labels.size(); i++)
+    {
+      db.add(false, SeqRecord{make_view(ref_labels[i]), make_view(ref_seqs[i]),
+                              View<char>{}}, ref_abundance);
+    }
+  dust_all(db, parameters);
+  Dbindex dbindex;
+  dbindex.prepare(parameters.opt_dbmask, db, parameters);
+  dbindex.add_all_sequences(parameters.opt_dbmask, db, parameters);
+
+  std::vector<std::string> query_labels, query_seqs;
+  read_fasta("data/chimera_queries.fasta", query_labels, query_seqs);
+
+  std::string flags;
+  struct chimera_info_s * ci = chimera_info_alloc();
+  chimera_detect_init(ci, parameters, dbindex, db, mode);
+  for (size_t i = 0; i < query_labels.size(); i++)
+    {
+      struct chimera_result_s result;
+      chimera_detect_single(ci,
+                            query_record_s{make_view(query_labels[i]),
+                                           make_view(query_seqs[i]),
+                                           query_abundance},
+                            &result);
+      flags += result.flag;
+    }
+  chimera_detect_cleanup(ci);
+  chimera_info_free(ci);
+
+  dbindex.clear();
+  db.clear();
+  return flags;
+}
+
+
+/* torognes/vsearch#660: an unset opt_abskew (0.0) used to disable the
+   abundance skew check in de novo mode (1/0 = inf). It now takes the default
+   of the matching command, as the command line does. References have
+   abundance 32: queries of abundance 1 pass every default skew (2.0, 16.0,
+   1.0), queries of abundance 64 pass none. */
+static int run_abskew_default_tests()
+{
+  struct Case { ChimeraMode mode; double default_abskew; char const * name; };
+  Case const cases[] = {
+    { ChimeraMode::uchime_denovo,   2.0,  "uchime_denovo"   },
+    { ChimeraMode::uchime3_denovo,  16.0, "uchime3_denovo"  },
+    { ChimeraMode::chimeras_denovo, 1.0,  "chimeras_denovo" },
+  };
+  constexpr int64_t ref_abundance = 32;
+  constexpr int64_t passing_query = 1;
+  constexpr int64_t failing_query = 64;
+
+  int failures = 0;
+  for (auto const & c : cases)
+    {
+      auto const passing = denovo_flags(c.mode, c.default_abskew, ref_abundance, passing_query);
+      auto const failing = denovo_flags(c.mode, c.default_abskew, ref_abundance, failing_query);
+      auto const unset = denovo_flags(c.mode, 0.0, ref_abundance, failing_query);
+
+      /* the data must make the skew check matter, or the test proves nothing */
+      if ((passing.find('Y') == std::string::npos) or (failing.find('Y') != std::string::npos))
+        {
+          std::fprintf(stderr, "FAIL: abskew %s: skew check does not matter here "
+                       "(passing=%s failing=%s)\n", c.name, passing.c_str(), failing.c_str());
+          ++failures;
+          continue;
+        }
+      if (unset != failing)
+        {
+          std::fprintf(stderr, "FAIL: abskew %s: unset gives %s, default %.1f gives %s\n",
+                       c.name, unset.c_str(), c.default_abskew, failing.c_str());
+          ++failures;
+          continue;
+        }
+      std::fprintf(stderr, "PASS: abskew %s: unset is the default %.1f\n",
+                   c.name, c.default_abskew);
+    }
+  return failures;
+}
+
+
 int main() {
     int rc = run_chimera_tsv();
     if (rc != 0)
@@ -236,5 +339,6 @@ int main() {
       }
 
     int failures = run_batch_tests();
+    failures += run_abskew_default_tests();
     return failures == 0 ? 0 : 1;
 }
