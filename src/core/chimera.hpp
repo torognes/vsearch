@@ -95,6 +95,32 @@ inline auto chimera_is_denovo(ChimeraMode const mode) -> bool {
   return mode != ChimeraMode::uchime_ref;
 }
 
+/* --abskew defaults, read by the command line (cli.cc) and by the library
+   path (chimera.cpp), which has no options_selected vector and takes a value
+   below the allowed minimum as "not set". */
+constexpr auto abskew_minimum = 1.0;
+constexpr auto abskew_default = 2.0;
+constexpr auto abskew_default_uchime3 = 16.0;
+constexpr auto abskew_default_chimeras_denovo = 1.0;
+static_assert(abskew_default >= abskew_minimum, "abskew default below its minimum");
+static_assert(abskew_default_uchime3 >= abskew_minimum, "abskew default below its minimum");
+static_assert(abskew_default_chimeras_denovo >= abskew_minimum, "abskew default below its minimum");
+
+inline auto default_abskew(ChimeraMode const mode) noexcept -> double {
+  switch (mode)
+    {
+    case ChimeraMode::uchime3_denovo:
+      return abskew_default_uchime3;
+    case ChimeraMode::chimeras_denovo:
+      return abskew_default_chimeras_denovo;
+    case ChimeraMode::uchime_ref:
+    case ChimeraMode::uchime_denovo:
+    case ChimeraMode::uchime2_denovo:
+    default:
+      return abskew_default;
+    }
+}
+
 /* Result of chimera detection for a single query.
    Fields match vsearch's --uchimeout 18-column format.
    For non-chimeric results (flag='N'), only query_label and flag are
