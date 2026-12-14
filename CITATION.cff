@@ -17,7 +17,7 @@ authors:
   orcid: "https://orcid.org/0000-0002-2808-0984"
 title: "VSEARCH: versatile open-source tool for microbiome analysis"
 version: 2.33.0
-date-released: 2026-11-23
+date-released: 2026-12-16
 url: "https://github.com/torognes/vsearch"
 preferred-citation:
   type: article

@@ -393,8 +393,7 @@ struct cluster_work_pool_s
       unoise_acceptance_(unoise_acceptance),
       sizer(static_cast<std::size_t>(nthreads)),
       busy(static_cast<std::size_t>(nthreads), 0.0),
-      counters(static_cast<std::size_t>(nthreads)),
-      pool_threads_(pool_threads)
+      counters(static_cast<std::size_t>(nthreads))
   {
     for (auto & thread_counters : counters)
       {
@@ -494,7 +493,9 @@ struct cluster_work_pool_s
      calling thread, which must outlive those rounds */
   auto lend_threads(RoundPool & threads) noexcept -> void
   {
-    assert(pool_threads_ == PoolThreads::lent);
+    /* the pool owns no threads: own_threads_ is set exactly when the
+       constructor was given PoolThreads::owned */
+    assert(own_threads_ == nullptr);
     assert(threads.worker_count() + 1 == busy.size());
     threads_ = &threads;
   }
@@ -539,7 +540,6 @@ private:
      read everything above them */
   int round_queries = 0;                // query slots in the current round
   std::atomic<int> next_query {0};      // next slot to claim in the round
-  PoolThreads const pool_threads_;      // does the pool own its threads?
   RoundPool * threads_ = nullptr;       // the threads searching the rounds
   /* PoolThreads::owned: every thread but the caller's; started last, the
      rounds they run call search_round() on this */

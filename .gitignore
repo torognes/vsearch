@@ -10,6 +10,7 @@
 __pycache__/
 .deps
 .dirstamp
+/api_examples/example_batch_session
 /api_examples/example_chimera
 /api_examples/example_cluster
 /api_examples/example_dbinfo

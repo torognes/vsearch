@@ -1,4 +1,4 @@
-**v2.33.0** released November 23rd, 2026
+**v2.33.0** released December 16th, 2026
 :   Includes the following changes:
 
     - add: new command `--search_global`, an exhaustive global-alignment
@@ -105,6 +105,19 @@
       threads, and batches of a few queries per thread are enough. The
       results are unchanged. `VsearchSession` grows: library users must
       recompile.
+    - change: library API version 0.30.0. `Parameters` gains
+      `opt_cons_notruncate`, and `opt_cons_truncate` becomes a `bool`:
+      library users must recompile.
+    - change: library API version 0.31.0. `Parameters` gains
+      `opt_minclustersize` and `opt_maxclustersize`: library users must
+      recompile.
+    - change: library API version 0.32.0. The member types of
+      `Parameters` are reviewed: `opt_slots` and `opt_fulldp` are
+      removed, eleven integer flags become `bool`, `opt_fastq_ascii`
+      and `opt_fastq_asciiout` become `int`, and `opt_iddef` becomes the
+      enumeration `IdentityDefinition`. Library users must recompile,
+      and write an enumerator where they assigned a number to
+      `opt_iddef`.
     - fix: `--fastq_mergepairs` computed `--fastq_maxdiffpct` over the
       alignment offset rather than the overlap, and tested
       `--fastq_minovlen` against the offset too. With staggered pairs
@@ -129,6 +142,17 @@
       now opened only once. This also affected process substitution
       (`--db <(...)`) on FreeBSD, where bash implements it with named
       pipes.
+    - fix: library users who left `opt_abskew` unset got no abundance
+      skew check in the *de novo* chimera detection modes. An unset
+      value now takes the default of the matching command: 2.0, 16.0
+      for `uchime3_denovo` and 1.0 for `chimeras_denovo` (library API
+      version 0.32.1, issue #660).
+    - fix: a `VsearchSession` whose configuration was rejected left its
+      thread in the mode where errors throw an exception, so a later
+      error outside any session threw instead of stopping vsearch.
+    - fix: vsearch did not compile against libc++ built with its ABI
+      v2 (for instance with Emscripten 6), where `std::array`
+      iterators are not pointers (issue #659).
     - improve: official support for GCC 4.8.5 and GCC 4.9, now built
       and tested by continuous integration.
     - improve: release assets now include the bash, zsh and fish shell
@@ -139,8 +163,9 @@
     - improve: documentation of `--maxaccepts` for search commands
       (issue #569), of gap costs and the raw score (issue #627), of the
       usearch commands vsearch spells differently, and of the ignored
-      options of `--allpairs_global`; a reference to the Rsearch R
-      package.
+      options of `--allpairs_global`, of how `--sintax` computes its
+      confidence values, and how they differ from usearch's; a reference
+      to the Rsearch R package.
     - improve: code testing (new automatic tests in vsearch-tests).
     - fix: the Windows binary distribution of v2.32.0 lacked
       `zlib1.dll` and `libbz2.dll`, and was built without bzip2
