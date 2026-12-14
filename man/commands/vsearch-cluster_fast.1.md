@@ -1,4 +1,4 @@
-% vsearch-cluster_fast(1) version 2.32.0 | vsearch manual
+% vsearch-cluster_fast(1) version 2.33.0 | vsearch manual
 % Torbjørn Rognes, Tomás Flouri, and Frédéric Mahé
 #(./fragments/date.md)
 
@@ -72,13 +72,19 @@ command writes quality values.
 
 #(./fragments/option_clusters.md)
 
+#(./fragments/option_cons_notruncate.md)
+
 #(./fragments/option_consout.md)
 
 #(./fragments/option_iddef.md)
 
 #(./fragments/option_maxaccepts.md)
 
+#(./fragments/option_maxclustersize.md)
+
 #(./fragments/option_maxrejects_8.md)
+
+#(./fragments/option_minclustersize.md)
 
 #(./fragments/option_msaout.md)
 

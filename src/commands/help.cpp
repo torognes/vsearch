@@ -70,7 +70,7 @@
   /*       0         1         2         3         4         5         6         7          */
   /*       01234567890123456789012345678901234567890123456789012345678901234567890123456789 */
   // C++17 refactoring: deduce the size with CTAD and drop this constant
-  static constexpr std::size_t help_line_count = 562;
+  static constexpr std::size_t help_line_count = 567;
   static constexpr std::array<char const *, help_line_count> help_message =
     {{
       "\n",
@@ -161,9 +161,10 @@
       "  --cluster_smallmem FILENAME cluster already sorted sequences (see -usersort)\n",
       "  --cluster_unoise FILENAME   denoise Illumina amplicon reads\n",
       " Parameters (most searching options also apply)\n",
-      "  --cons_truncate             do not ignore terminal gaps in MSA for consensus\n",
+      "  --cons_notruncate           terminal gaps do not vote in consensus\n",
+      "  --cons_truncate             ignored (terminal gaps vote by default)\n",
       "  --id REAL                   reject if identity lower, accepted values: 0-1.0\n",
-      "  --iddef INT                 id definition, 0-4=CD-HIT,all,int,MBL,BLAST (2)\n",
+      "  --iddef INT                 identity, 0-5=CD-HIT,all,int,MBL,BLAST,score (2)\n",
       "  --qmask none|dust|soft      mask seqs with dust, soft or no method (dust)\n",
       "  --sizein                    propagate abundance annotation from input\n",
       "  --strand plus|both          cluster using plus or both strands (plus)\n",
@@ -178,6 +179,8 @@
       "  --clusters STRING           output each cluster to a separate FASTA file\n",
       "  --consout FILENAME          output cluster consensus sequences to FASTA file\n",
       "  --lengthout                 write length annotation to output\n",
+      "  --maxclustersize INT        skip larger clusters in clusters/centroids/MSA\n",
+      "  --minclustersize INT        skip smaller clusters in clusters/centroids/MSA\n",
       "  --mothur_shared_out FN      filename for OTU table output in mothur format\n",
       "  --msaout FILENAME           output multiple seq. alignments to FASTA file\n",
       "  --otutabout FILENAME        filename for OTU table output in classic format\n",
@@ -381,7 +384,7 @@
       "  --acceptall                 output all pairwise alignments\n",
       "\n",
       "Restriction site cutting\n",
-      "  --cut FILENAME              filename of FASTA formatted input sequences\n",
+      "  --cut FILENAME              filename of FASTA or FASTQ input sequences\n",
       " Parameters\n",
       "  --cut_pattern STRING        pattern to match with ^ and _ at cut sites\n",
       " Output\n",
@@ -403,6 +406,8 @@
       "\n",
       "Searching\n",
       "  --search_exact FILENAME     filename of queries for exact match search\n",
+      "  --search_global FILENAME    filename of queries for exhaustive global search\n",
+      "  --search_oligodb FILENAME   filename of sequences to search for oligos\n",
       "  --usearch_global FILENAME   filename of queries for global alignment search\n",
       " Data\n",
       "  --db FILENAME               FASTA or UDB database (only FASTA for search_exact)\n",
@@ -413,7 +418,7 @@
       "  --gapopen STRING            penalties for gap opening (20I/2E)\n",
       "  --hardmask                  mask by replacing with N instead of lower case\n",
       "  --id REAL                   reject if identity lower\n",
-      "  --iddef INT                 id definition, 0-4=CD-HIT,all,int,MBL,BLAST (2)\n",
+      "  --iddef INT                 identity, 0-5=CD-HIT,all,int,MBL,BLAST,score (2)\n",
       "  --idprefix INT              reject if first n nucleotides do not match\n",
       "  --idsuffix INT              reject if last n nucleotides do not match\n",
       "  --lca_cutoff REAL           fraction of matching hits required for LCA (1.0)\n",

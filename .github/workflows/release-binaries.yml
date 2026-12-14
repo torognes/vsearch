@@ -8,8 +8,8 @@ name: Release binaries
 # Three decisions shape this file.
 #
 # 1. Every asset is built from the SOURCE TARBALL, not from the checkout. The
-#    tarball ships configure and the 63 manual pages, so no job needs
-#    autoconf, automake or pandoc -- which is what lets the macOS jobs drop
+#    tarball ships the Makefiles and the 63 manual pages, so no job needs
+#    pandoc -- which is what let the macOS jobs drop
 #    the Homebrew dance in .github/actions/setup-macos-build-deps, and what
 #    lets the CentOS 7 job work at all. It also means every release tests its
 #    own source distribution on fourteen platforms.
@@ -74,21 +74,22 @@ jobs:
     - name: Install dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y autoconf automake g++ make pandoc libbz2-dev zlib1g-dev
+        sudo apt-get install -y g++ make pandoc libbz2-dev zlib1g-dev
 
     - name: Build the tarball
       id: build
       run: |
-        ./autogen.sh
-        ./configure
         make dist
-        version=$(sed -n 's/^AC_INIT(\[vsearch\], *\[\([^]]*\)\].*/\1/p' configure.ac)
+        version=$(cat VERSION)
+        # 'make dist' writes into dist/; move it to the workspace root, which
+        # is where every later job expects to find it.
+        mv "dist/vsearch-${version}.tar.gz" .
         test -f "vsearch-${version}.tar.gz"
         echo "version=${version}" >> "$GITHUB_OUTPUT"
         if [ "${{ github.event_name }}" = "release" ] ; then
           tag="${{ github.event.release.tag_name }}"
           if [ "${tag}" != "v${version}" ] ; then
-            echo "::error::release tag ${tag} does not match configure.ac version ${version}" >&2
+            echo "::error::release tag ${tag} does not match VERSION (${version})" >&2
             exit 1
           fi
         fi
@@ -121,7 +122,7 @@ jobs:
           - { asset: linux-mips64el-static, host: mips64el-linux-gnuabi64, pkgs: "g++-mips64el-linux-gnuabi64 libsimde-dev", ld: "-static-libstdc++ -static-libgcc" }
           - { asset: linux-riscv64,         host: riscv64-linux-gnu,       pkgs: "g++-riscv64-linux-gnu libsimde-dev",       ld: "" }
           - { asset: linux-riscv64-static,  host: riscv64-linux-gnu,       pkgs: "g++-riscv64-linux-gnu libsimde-dev",       ld: "-static-libstdc++ -static-libgcc" }
-          - { asset: win-x86_64,            host: x86_64-w64-mingw32,      pkgs: "mingw-w64 libz-mingw-w64-dev zip",         ld: "", binary: vsearch.exe, format: zip }
+          - { asset: win-x86_64,            host: x86_64-w64-mingw32,      pkgs: "g++-mingw-w64-x86-64-posix libz-mingw-w64-dev zip curl ca-certificates zstd", ld: "", binary: vsearch.exe, format: zip }
 
     steps:
     - name: Checkout
@@ -155,17 +156,32 @@ jobs:
             set -eu
             sed -i "s|^# deb http://snapshot|deb http://snapshot|" /etc/apt/sources.list
             sed -i "s|^deb http://deb.debian.org|# deb http://deb.debian.org|" /etc/apt/sources.list
-            apt-get -o Acquire::Check-Valid-Until=false update -qq
-            apt-get install -y -qq g++ make zlib1g-dev libbz2-dev ${{ matrix.target.pkgs }}
+            # snapshot.debian.org throttles, and resets connections mid-file
+            # ("Connection reset by peer"). bullseye's apt (2.2) does not
+            # retry a failed download unless told to, and a reset can outlast
+            # its immediate retries, so the whole install is also given three
+            # tries, 30 s apart.
+            apt-get -o Acquire::Check-Valid-Until=false -o Acquire::Retries=5 update -qq
+            for attempt in 1 2 3 ; do
+              apt-get -o Acquire::Retries=5 install -y -qq \
+                g++ make zlib1g-dev libbz2-dev ${{ matrix.target.pkgs }} && break
+              test "${attempt}" -lt 3 || exit 1
+              echo "apt-get install failed (attempt ${attempt}), retrying in 30 s" >&2
+              sleep 30
+            done
             g++ --version | head -n 1
             ldd --version | head -n 1
             # Debian ships mingw-w64 twice, as a win32 and a posix threading
-            # model, and picks win32 by default; Ubuntu picks posix. The win32
+            # model, and picks win32 by default. Up to GCC 12 the win32
             # libstdc++ is built without gthreads, so <thread>, <mutex> and
             # <condition_variable> are empty headers and utils/threads.hpp
             # fails to compile -- which is what moving this build off
-            # ubuntu-latest exposed. Select posix, as Ubuntu does. The guard
-            # keeps this a no-op for every non-Windows target.
+            # ubuntu-latest exposed. bullseye is GCC 10, so select posix.
+            # GCC 13 implements all three on native Win32 primitives, so the
+            # model name stopped being evidence of capability there: if this
+            # image is ever bumped past bullseye, re-test rather than assume
+            # this block is still needed. The guard keeps it a no-op for
+            # every non-Windows target.
             if [ -x /usr/bin/x86_64-w64-mingw32-g++-posix ] ; then
               update-alternatives --set x86_64-w64-mingw32-gcc /usr/bin/x86_64-w64-mingw32-gcc-posix
               update-alternatives --set x86_64-w64-mingw32-g++ /usr/bin/x86_64-w64-mingw32-g++-posix
@@ -176,6 +192,12 @@ jobs:
                 echo "::error::mingw-w64 is on the win32 threading model; C++11 <thread> is unavailable" >&2
                 exit 1
               }
+            fi
+            # zlib1.dll and libbz2.dll are not part of Windows: stage them,
+            # and bzlib.h, before the build (issue #658).
+            if [ "${HOST}" = x86_64-w64-mingw32 ] ; then
+              export BUNDLE_DIR=/work/bundle
+              sh /work/.github/scripts/windows-dlls.sh
             fi
             sh /work/.github/scripts/build-asset.sh
           '
@@ -260,9 +282,9 @@ jobs:
       with:
         name: source-distribution
 
-    # No Homebrew step: building from the tarball needs no autoconf, no
-    # automake and no pandoc, and the macOS SDK already provides zlib.h and
-    # bzlib.h. MACOSX_DEPLOYMENT_TARGET is pinned to 10.9 by configure.ac.
+    # No Homebrew step: building from the tarball needs no pandoc, and the
+    # macOS SDK already provides zlib.h and bzlib.h.
+    # MACOSX_DEPLOYMENT_TARGET is pinned to 11.0 by src/Makefile.
     - name: Build
       env:
         ASSET: ${{ matrix.target.asset }}

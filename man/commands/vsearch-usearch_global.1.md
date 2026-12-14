@@ -1,4 +1,4 @@
-% vsearch-usearch_global(1) version 2.32.0 | vsearch manual
+% vsearch-usearch_global(1) version 2.33.0 | vsearch manual
 % Torbjørn Rognes, Tomás Flouri, and Frédéric Mahé
 #(./fragments/date.md)
 
@@ -29,6 +29,12 @@ Setting both to 0 considers every candidate the pre-filter kept; add
 against the whole database. Using values of `--id`
 below 0.5 is unlikely to capture additional hits due to the k-mer
 pre-filter.
+
+An exhaustive search is what
+[`vsearch-search_global(1)`](./vsearch-search_global.1.md) does by
+design, and it is the better way to ask for one: the three options above
+still build the *k*-mer index and still size their buffers for the
+pre-filtered search, where `--search_global` does neither.
 
 Alignment is global, not local: a query is aligned end-to-end against a
 target rather than searched for as a subsequence, and at most one
@@ -82,7 +88,7 @@ option.
 
 #(./fragments/option_iddef.md)
 
-#(./fragments/option_maxaccepts.md)
+#(./fragments/option_maxaccepts_search.md)
 
 #(./fragments/option_maxrejects.md)
 
@@ -332,6 +338,7 @@ vsearch \
 # SEE ALSO
 
 [`vsearch-allpairs_global(1)`](./vsearch-allpairs_global.1.md),
+[`vsearch-search_global(1)`](./vsearch-search_global.1.md),
 [`vsearch-makeudb_usearch(1)`](./vsearch-makeudb_usearch.1.md),
 [`vsearch-sintax(1)`](./vsearch-sintax.1.md),
 [`vsearch-cigar(5)`](../formats/vsearch-cigar.5.md),

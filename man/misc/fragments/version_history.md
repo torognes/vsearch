@@ -1,3 +1,184 @@
+**v2.33.0** released December 16th, 2026
+:   Includes the following changes:
+
+    - add: new command `--search_global`, an exhaustive global-alignment
+      search: every database sequence is aligned against every query,
+      with no word pre-filter and no early stop, so a hit is found
+      whatever its identity. No k-mer index is built, and memory does
+      not grow with the thread count (issue #132).
+    - add: new command `--search_oligodb`, reporting every occurrence
+      of every oligo (primers, tags, barcodes, up to 64 nt, IUPAC codes
+      allowed) in the query sequences, with its position, on both
+      strands, gaps included, and truncated occurrences at the sequence
+      ends. Written for long reads carrying several copies of a target
+      (concatemers, rolling-circle amplification). Output with
+      `--userout`, `--blast6out` or `--alnout`, in input order at any
+      `--threads` value (related to issue #423).
+    - add: new option `--tabbedout` for `--fastq_mergepairs`, reporting
+      for each input pair, merged or not, how far it got through the
+      merging pipeline and why it stopped. Lines are in input order at
+      any `--threads` value (issue #524).
+    - add: `--relabel @` relabels records with a sample identifier
+      derived from the input file name, as usearch does, for every
+      command accepting `--relabel` (issue #202).
+    - add: `--iddef 5`, a score-based identity definition that reflects
+      the scoring options (`--match`, `--mismatch`, `--gapopen`,
+      `--gapext`), and the matching `id5` userfield (issue #627).
+    - add: `--cut` and `--uchime_ref` now accept fastq input files;
+      quality values are ignored and outputs stay fasta (issue #496).
+    - add: `--uchime_denovo`, `--uchime2_denovo`, `--uchime3_denovo`
+      and `--chimeras_denovo` are now multithreaded, and like the other
+      multithreaded commands use all available cores by default. Their
+      results, and the order in which they are written, are identical
+      whatever the number of threads (issue #118).
+    - add: in fasta input, lines starting with ';' (the comment lines
+      of the original FASTA format, used for instance by FAIR-bioHeaders
+      for file-level metadata) are skipped, before the first record
+      (such files were rejected) and inside records (the line was read
+      as sequence, the ';' stripped with a warning) (issue #662).
+    - change: `--uchime_ref` now writes its results in the order of the
+      queries, whatever the number of threads. Previously the order of
+      the entries could vary from run to run with more than one thread;
+      the entries themselves are unchanged.
+    - add: new options `--minclustersize` and `--maxclustersize` for
+      `--cluster_fast`, `--cluster_size`, `--cluster_smallmem` and
+      `--cluster_unoise`: clusters out of the size range are left out
+      of `--clusters` (no file is created), `--centroids`,
+      `--consout`, `--msaout` and `--profile`, so that thousands of
+      small clusters no longer cost thousands of files. `--uc` and the
+      OTU tables are not filtered (issue #263).
+    - add: new option `--cons_notruncate` for `--cluster_fast`,
+      `--cluster_size`, `--cluster_smallmem` and `--cluster_unoise`:
+      terminal gaps do not vote in the consensus (`--consout`,
+      `--msaout`) and are not counted in `--profile`, and the columns
+      outside the centroid are kept, so that flanking regions present
+      in only part of a cluster are not lost. Default output is
+      unchanged (issue #86).
+    - change: the `--uchimealns` alignments of `--uchime_denovo`,
+      `--uchime2_denovo`, `--uchime3_denovo` and `--uchime_ref` are
+      trimmed to the query: parent regions reaching beyond the query
+      are no longer shown as runs of gaps on the query line. Detection
+      results are unchanged (issue #159).
+    - change: `--search_exact` now writes its results in the order of
+      the queries, whatever the number of threads, and no longer runs
+      slower with more threads than with one: the queries are claimed
+      in chunks instead of one at a time. The entries themselves are
+      unchanged.
+    - change: `--fastq_mergepairs` reads its two input files at the same
+      time with `--threads` 5 or more (3 or more for compressed input),
+      one of the threads parsing the reverse reads; this makes the
+      command about 1.7 times faster from 8 threads on, and on
+      compressed input from 3 threads on. The results are unchanged.
+    - add: a warning when an option is given as an abbreviation of its
+      full name (for instance `--thread` for `--threads`). The
+      abbreviation is still honoured.
+    - change: `--fastq_mergepairs` now rejects staggered pairs in both
+      directions under the default `--fastq_nostagger`. Previously a
+      forward read running past the reverse read's 5' end was merged
+      and its overhang silently dropped. Runs with truncated reads of
+      unequal lengths may report slightly fewer merged pairs.
+    - change: `--query` is now rejected with an explicit message.
+      Previously it was silently taken as an abbreviation of
+      `--query_cov`; `--que` and `--quer` are now ambiguous.
+    - change: the cluster-name column of `--fastx_uniques --tabbedout`
+      now follows `--relabel_md5`, `--relabel_sha1` and
+      `--relabel_self`, like the fasta headers already did.
+    - change: the build system is now a set of hand-written Makefiles;
+      autoconf and automake are no longer needed, and the version
+      number lives in the `VERSION` file. Configure switches become
+      make variables (`PREFIX=`, `ZLIB=0`, `MANPAGES=0`,
+      `COMPLETION=0`, `DEBUG=1`), and `CFLAGS`/`CXXFLAGS` are appended
+      to the defaults instead of replacing them.
+    - change: vsearch is now compiled at `-O3` by default.
+    - change: the minimum macOS version targeted by the build is raised
+      from 10.9 (Mavericks) to 11.0 (Big Sur), which silences a clang
+      warning on recent macOS versions; macOS binaries now require
+      Big Sur or later (issue #657).
+    - change: library API version 0.28.0. `struct hit` changes layout
+      (64-bit `nwscore`, new `id5` field) and `Parameters` gains two
+      fields for `--relabel @`: library users must recompile.
+    - change: library API version 0.29.0. The batch functions
+      (`search_batch`, `chimera_detect_batch`, `cluster_assign_batch`)
+      now reuse worker threads and per-thread state owned by the
+      `VsearchSession`, instead of creating them at each call: the fixed
+      cost of a call drops from 0.1-1.1 ms to 3-32 µs at 8 to 24
+      threads, and batches of a few queries per thread are enough. The
+      results are unchanged. `VsearchSession` grows: library users must
+      recompile.
+    - change: library API version 0.30.0. `Parameters` gains
+      `opt_cons_notruncate`, and `opt_cons_truncate` becomes a `bool`:
+      library users must recompile.
+    - change: library API version 0.31.0. `Parameters` gains
+      `opt_minclustersize` and `opt_maxclustersize`: library users must
+      recompile.
+    - change: library API version 0.32.0. The member types of
+      `Parameters` are reviewed: `opt_slots` and `opt_fulldp` are
+      removed, eleven integer flags become `bool`, `opt_fastq_ascii`
+      and `opt_fastq_asciiout` become `int`, and `opt_iddef` becomes the
+      enumeration `IdentityDefinition`. Library users must recompile,
+      and write an enumerator where they assigned a number to
+      `opt_iddef`.
+    - fix: `--fastq_mergepairs` computed `--fastq_maxdiffpct` over the
+      alignment offset rather than the overlap, and tested
+      `--fastq_minovlen` against the offset too. With staggered pairs
+      or reads of unequal lengths, pairs above the documented limits
+      were merged (for instance a 9 nt overlap under the default
+      minimum of 10).
+    - fix: `--search_exact` reported a raw score of query length times
+      `--match` even for queries holding ambiguous symbols, which the
+      aligners score as zero; it now agrees with `--usearch_global`.
+    - fix: raw alignment scores above 2^31 wrapped around to negative
+      values in the `raw` userfield.
+    - fix: `--sintax` did not apply its documented default `--dbmask
+      dust` to a fasta reference database, and behaved as with `--dbmask
+      soft` instead: an all-lowercase reference left every query
+      unclassified. The database is now DUST-masked, so classifications
+      can change, and a fasta database and the UDB built from it by
+      default now give the same results (issue #570).
+    - fix: a named pipe given to `--db` (`--usearch_global`,
+      `--sintax`, `--orient`, `--uchime_ref`) could hang forever: it was
+      opened a first time to look for a UDB signature, then opened again
+      to be read, and data written in between was lost. A named pipe is
+      now opened only once. This also affected process substitution
+      (`--db <(...)`) on FreeBSD, where bash implements it with named
+      pipes.
+    - fix: library users who left `opt_abskew` unset got no abundance
+      skew check in the *de novo* chimera detection modes. An unset
+      value now takes the default of the matching command: 2.0, 16.0
+      for `uchime3_denovo` and 1.0 for `chimeras_denovo` (library API
+      version 0.32.1, issue #660).
+    - fix: library users could pass uchime scoring options the command
+      line rejects (`opt_xn` <= 1, `opt_dn` <= 0, and `opt_mindiffs`,
+      `opt_mindiv` or `opt_minh` <= 0 outside `uchime2_denovo` and
+      `uchime3_denovo`); with `opt_dn` = 0 the h-score could divide by
+      zero. The chimera detection entry points now reject them with the
+      command line's messages (library API version 0.32.2).
+    - fix: a `VsearchSession` whose configuration was rejected left its
+      thread in the mode where errors throw an exception, so a later
+      error outside any session threw instead of stopping vsearch.
+    - fix: vsearch did not compile against libc++ built with its ABI
+      v2 (for instance with Emscripten 6), where `std::array`
+      iterators are not pointers (issue #659).
+    - improve: official support for GCC 4.8.5 and GCC 4.9, now built
+      and tested by continuous integration.
+    - improve: release assets now include the bash, zsh and fish shell
+      completion scripts.
+    - improve: the online manual is now also published for each
+      release, so that users of an older version can read the manual
+      of the version they have.
+    - improve: documentation of `--maxaccepts` for search commands
+      (issue #569), of gap costs and the raw score (issue #627), of the
+      usearch commands vsearch spells differently, and of the ignored
+      options of `--allpairs_global`, of how `--sintax` computes its
+      confidence values, and how they differ from usearch's; a reference
+      to the Rsearch R package.
+    - improve: code testing (new automatic tests in vsearch-tests).
+    - fix: the Windows binary distribution of v2.32.0 lacked
+      `zlib1.dll` and `libbz2.dll`, and was built without bzip2
+      support, so it could read neither gzip- nor bzip2-compressed
+      input. Both DLLs are back in the `bin` folder, next to
+      `vsearch.exe` (issue #658).
+
 **v2.32.0** released September 18th, 2026
 :   Includes the following changes:
 

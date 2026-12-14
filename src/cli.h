@@ -81,6 +81,8 @@ enum struct Command : int
     allpairs_global,
     usearch_global,
     search_exact,
+    search_global,
+    search_oligodb,
     sintax,
     orient,
     cluster_fast,

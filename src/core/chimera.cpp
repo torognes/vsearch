@@ -86,6 +86,9 @@
 #include "utils/open_file.hpp"
 #include "utils/span.hpp"
 #include "utils/threads.hpp"
+#include "core/batch_session.hpp"  // batch_state_s, current_batch_session, run_batch_round
+#include "utils/round_gate.hpp"  // RoundGate
+#include "utils/batch_sizer.hpp"  // BatchSizer, batch_times_s
 #include "utils/worker_loop.hpp"
 #include "utils/print_view.hpp"  // fprint
 #include <algorithm>  // std::copy, std::fill, std::fill_n, std::max, std::max_element, std::min, std::sort, std::transform
@@ -94,10 +97,15 @@
 #include <cstddef> // std::ptrdiff_t, std::size_t
 #include <cstdint> // int64_t, uint64_t
 #include <cstdio>  // std::FILE, std::fprintf, std::fputs
+#include <cstring>  // std::memcmp
 #include <iterator>  // std::next
 #include <limits>
+#include <map>  // std::map
 #include <memory>
-#include <mutex>  // std::mutex, std::lock_guard, std::unique_lock
+#include <atomic>  // std::atomic
+#include <chrono>  // std::chrono::steady_clock
+#include <mutex>  // std::mutex, std::lock_guard
+#include <thread>  // std::thread
 #include <numeric>  // std::accumulate
 #include <string>  // std::string
 #include <utility>  // std::move
@@ -127,9 +135,10 @@ constexpr auto maxcandidates = few * maxparts;
 constexpr auto rejects = 16;
 constexpr auto chimera_id = 0.55;
 /* mutex_output, fp_uchimealns and fp_uchimeout are no longer file-static: they
-   live in chimera_cli_state_s and are injected into the detection core
-   (eval_parents/eval_parents_long) as a nullable pointer — the CLI passes its
-   state to emit output, the library path passes nullptr (E6). mutex_input is
+   live in chimera_cli_state_s and are used only by the CLI report writers
+   (print_report/print_report_long, called from process_query); the detection
+   core (eval_parents/eval_parents_long) writes no output on either path
+   (E6). mutex_input is
    likewise not here — it only serializes input reading on the CLI path and is
    owned as a local by chimera_threads_run(). */
 
@@ -149,6 +158,36 @@ struct alignment_rows_s {
   Span<char> model;
   Span<char> diffs;
   Span<char> votes;
+};
+
+
+/* The figures eval_parents() or eval_parents_long() computed for the current
+   query, kept for the report writers (--uchimealns and --uchimeout, or
+   --alnout and --tabbedout for --chimeras_denovo). Detection fills them and
+   writes nothing; the writers run later, when the query's result is output.
+   Valid when the detection status is low_score or higher. The output step
+   reads it from the query's chimera_query_result_s, which also carries
+   best_h and, when needed, the alignment rows. Named after the matching
+   chimera_result_s fields. */
+struct chimera_report_s {
+  int parent_a = 0;  /* seqno of the parent printed as A */
+  int parent_b = 0;
+  int parent_c = -1;  /* third parent (eval_parents_long only), or -1 */
+  bool parents_swapped = false;  /* paln[1] is parent A (eval_parents only) */
+  double id_query_model = 0.0;
+  double id_query_a = 0.0;
+  double id_query_b = 0.0;
+  double id_query_c = 0.0;  /* eval_parents_long only */
+  double id_a_b = 0.0;  /* eval_parents only */
+  double id_query_top = 0.0;
+  double divergence = 0.0;  /* QM - QT, eval_parents only */
+  double divergence_percent = 0.0;  /* 100 * (QM - QT) / QT */
+  int left_yes = 0;  /* the six vote counts: eval_parents only */
+  int left_no = 0;
+  int left_abstain = 0;
+  int right_yes = 0;
+  int right_no = 0;
+  int right_abstain = 0;
 };
 
 
@@ -241,18 +280,35 @@ struct chimera_info_s
   std::vector<bool> ignore;
 
   double best_h = 0;
+  struct chimera_report_s report;  /* filled by eval_parents*, read by the report writers */
 
   int parts = 0;  /* number of query parts for chimera detection */
 
   /* si[0 .. parts_ready) have been through query_init(). The rest are built on
-     demand by chimera_process_query, because each one owns a k-mer counter
-     array with one entry per database sequence: building all maxparts of them
-     up front costs 100 x 2 bytes per reference per thread, and a uchime run
-     uses four of them. dbindex/tophits are the two query_init() arguments that
-     are not already reachable from ci. */
+     demand by chimera_process_query, because each one owns an aligner and a
+     hit buffer, and a uchime run uses four of the maxparts. (Each also used
+     to own a k-mer counter array with one entry per database sequence; they
+     now share kmer_counters below.) dbindex/tophits are the two query_init()
+     arguments that are not already reachable from ci. */
   int parts_ready = 0;
   struct Dbindex const * dbindex = nullptr;
   int tophits = 0;
+
+  /* The k-mer counters of this thread's part searches: one array, with one
+     entry per database sequence, lent to each part's searchinfo_s while it
+     is searched (see PartSearchLoan). The parts are searched one after the
+     other, and search_topscores() clears the counters it reads, so they
+     can share it: one array per thread instead of one per part, of which
+     --chimeras_denovo uses up to 100. Sized by chimera_thread_init. */
+  std::vector<count_t> kmer_counters;
+
+  /* The SIMD aligner of this thread's part searches, lent the same way:
+     search_onequery() prepares it for its own part (search16_qprep) before
+     aligning, so nothing carries over from one part to the next. Its
+     backtrack buffer grows to part length x target length x 8 bytes, which
+     one aligner per part multiplied by up to 100 on long reads (about
+     800 MB per thread for 10 kb reads). Created by chimera_thread_init. */
+  std::unique_ptr<s16info_s, s16info_deleter> part_aligner;
 
   /* API result fields — populated by eval_parents when result_out is set */
   struct chimera_result_s * result_out = nullptr;
@@ -308,14 +364,14 @@ struct chimera_info_s
 /* Per-invocation CLI state for the chimera() command — the statics used only
    by the CLI path: the query file handle, progress, the six stats
    counters/abundances, the chimeras/nonchimeras/borderline output handles, the
-   per-thread chimera_info array, and the detection-core output handles
+   per-thread chimera_info array, and the report output handles
    (fp_uchimealns/fp_uchimeout) with the mutex serializing all CLI writes.
    Threaded through chimera_threads_run() and chimera_thread_core() so the CLI
    command is reentrant (E4). The detection core (eval_parents /
    eval_parents_long, reached from both the CLI and the library
-   chimera_detect_single) receives this state as a nullable pointer: the CLI
-   passes it to emit output, the library path passes nullptr and writes no
-   files (E6 split of the core from its CLI output). */
+   chimera_detect_single) never sees this state: it leaves its figures in
+   chimera_info_s::report, and the CLI writes them from process_query (E6
+   split of the core from its CLI output). */
 struct chimera_cli_state_s
 {
   /* the run configuration, threaded through the CLI-path helpers instead of the
@@ -368,6 +424,67 @@ enum struct Status : unsigned char {
   suspicious,   // (3) score >= minh, not available with uchime2_denovo and uchime3_denovo
   chimeric,      // (4) score >= minh && divdiff >= opt_mindiv && ...
 };
+
+
+/* The rows of one query's --uchimealns (--alnout) block, copied out of the
+   worker's chimera_info_s, which the worker's next query overwrites. All
+   rows have the alignment's length. */
+struct chimera_alignment_s {
+  std::vector<char> query;
+  std::vector<std::vector<char>> parents;  /* in chimera_info_s::paln order */
+  std::vector<int> parent_seqnos;  /* parallel to parents */
+  std::vector<char> diffs;
+  std::vector<char> votes;  /* eval_parents only; empty otherwise */
+  std::vector<char> model;
+};
+
+
+/* One part search of a query, as the denovo batch driver needs it to check
+   a result computed against an index that missed some earlier queries: the
+   heap threshold the search left (see TopscoresThreshold) and the part's
+   unique k-mers. */
+struct chimera_part_search_s {
+  struct TopscoresThreshold threshold;
+  std::vector<unsigned int> kmers;
+};
+
+
+/* Everything the CLI writes or counts for one query, taken from the worker's
+   chimera_info_s once detection is over, so that the output step reads
+   this and nothing else. header and sequence are views: into the database
+   in denovo mode, into the worker's chimera_info_s for --uchime_ref (valid
+   until that worker claims its next query). The alignment rows are copied
+   only for a chimera, and only when --uchimealns (--alnout) is set. */
+struct chimera_query_result_s {
+  Status status = Status::no_parents;
+  unsigned int seqno = 0;  /* denovo: the query's database index */
+  uint64_t query_position = 0;  /* --uchime_ref: progress in the query file */
+  int64_t abundance = 0;
+  View<char> header {nullptr, 0};
+  View<char> sequence {nullptr, 0};
+  double best_h = 0.0;
+  struct chimera_report_s report;
+  struct chimera_alignment_s alignment;
+  /* denovo batch driver only: one per part search, none when the query was
+     too short to be split and searched */
+  std::vector<struct chimera_part_search_s> part_searches;
+  /* owned copies of the header and sequence, taken when the result must
+     outlive its worker's next claim (keep_query_text) */
+  std::vector<char> header_copy;
+  std::vector<char> sequence_copy;
+};
+
+
+/* Puts the results of the worker pool back into query order: a worker
+   writes its query if it is the next one due, then the queries that were
+   waiting for it; otherwise it leaves its result here and moves on. No
+   worker waits for another. Guarded by chimera_cli_state_s::mutex_output. */
+namespace {
+struct ordered_output_s {
+  unsigned int next_rank = 0;  /* the claim rank of the next query to write */
+  std::map<unsigned int, struct chimera_query_result_s> waiting;
+};
+}  // anonymous namespace
 
 
 // anonymous namespace: limit visibility and usage to this translation unit
@@ -423,6 +540,42 @@ namespace {
     std::fputs(padded_name, output_handle);
     fprint(output_handle, row);
     fprint(output_handle, '\n');
+  }
+
+  constexpr auto alignment_gap = '-';
+
+  constexpr auto is_residue(char const symbol) noexcept -> bool {
+    return symbol != alignment_gap;
+  }
+
+  /* The columns of an --uchimealns alignment that hold the query, from
+     its first residue to one past its last. Outside of that span, the
+     columns are parent overhang facing terminal gaps of the query: they
+     carry no diffs and no votes, and are not printed (issue #159). */
+  struct column_span_s {
+    int first;
+    int last;
+  };
+
+  auto query_column_span(std::vector<char> const & query) noexcept -> column_span_s {
+    auto const first = std::find_if(query.cbegin(), query.cend(), is_residue);
+    assert(first != query.cend());  // a query has at least one residue
+    auto const last = std::find_if(query.crbegin(), query.crend(), is_residue).base();
+    return {
+      static_cast<int>(std::distance(query.cbegin(), first)),
+      static_cast<int>(std::distance(query.cbegin(), last)),
+    };
+  }
+
+  /* Residues of an aligned parent in the columns before 'column', so that
+     position counters start right when the leading overhang is skipped. */
+  auto residues_before(std::vector<char> const & aligned_parent,
+                       int const column) noexcept -> int {
+    assert(column >= 0);
+    assert(static_cast<std::size_t>(column) <= aligned_parent.size());
+    return static_cast<int>(std::count_if(aligned_parent.cbegin(),
+                                          std::next(aligned_parent.cbegin(), column),
+                                          is_residue));
   }
 
 }  // end of anonymous namespace
@@ -1156,9 +1309,8 @@ auto compute_diffs(struct chimera_info_s const * ci,
 }
 
 
-auto eval_parents_long(struct chimera_info_s * ci, struct chimera_cli_state_s * cli, struct Database const & db) -> Status
+auto eval_parents_long(struct chimera_info_s * ci, struct Database const & db) -> Status
 {
-  struct Parameters const & parameters = *ci->parameters;
   /* always chimeric if called */
   auto const status = Status::chimeric;
 
@@ -1237,167 +1389,21 @@ auto eval_parents_long(struct chimera_info_s * ci, struct chimera_cli_state_s * 
       r->flag = 'Y';  /* eval_parents_long is always chimeric */
     }
 
-  /* CLI-only alignment/tabbed output; the library path (cli == nullptr) has
-     already populated the API result above and writes no files. */
-  if (cli == nullptr)
-    {
-      return status;
-    }
-
-  std::lock_guard<std::mutex> const output_lock(cli->mutex_output);
-
-  if ((parameters.opt_alnout != nullptr) and (status == Status::chimeric))
-    {
-      fprint(cli->fp_uchimealns, '\n');
-      fprint(cli->fp_uchimealns, "----------------------------------------"
-                                 "--------------------------------\n");
-      fprint(cli->fp_uchimealns, "Query   (");
-      fprint_integer(cli->fp_uchimealns, ci->query_len, 5);
-      fprint(cli->fp_uchimealns, " nt) ");
-      header_fprint_strip(cli->fp_uchimealns,
-                          ci->query_head,
-                          attributes_to_strip(parameters));
-
-      if (ci->parents_found > maxparents)  // 20 parents max ('A' to 'U')
-        {
-          fatal("Internal error: chimera parents_found exceeds maxparents");
-        }
-      for (int f = 0; f < ci->parents_found; ++f)
-        {
-          int const parent_seqno = static_cast<int>(ci->cand_list[static_cast<size_t>(ci->best_parents[static_cast<size_t>(f)])]);
-          fprint(cli->fp_uchimealns, "\nParent");
-          fprint(cli->fp_uchimealns, static_cast<char>('A' + f));
-          fprint(cli->fp_uchimealns, " (");
-          fprint_integer(cli->fp_uchimealns, db.getsequencelen(static_cast<uint64_t>(parent_seqno)), 5);
-          fprint(cli->fp_uchimealns, " nt) ");
-          header_fprint_strip(cli->fp_uchimealns,
-                              db.header_view(static_cast<uint64_t>(parent_seqno)),
-                              attributes_to_strip(parameters));
-        }
-
-      fprint(cli->fp_uchimealns, "\n\n");
-
-
-      int const width = parameters.opt_alignwidth > 0 ? parameters.opt_alignwidth : alnlen;
-      int qpos = 0;
-      std::array<int, maxparents> ppos {{}};
-      int rest = alnlen;
-
-      for (int i = 0; i < alnlen; i += width)
-        {
-          /* count non-gap symbols on current line */
-
-          int qnt = 0;
-          std::array<int, maxparents> pnt {{}};
-
-          int const w = std::min(rest, width);
-
-          for (int j = 0; j < w; ++j)
-            {
-              if (ci->qaln[static_cast<size_t>(i + j)] != '-')
-                {
-                  ++qnt;
-                }
-
-              for (int f = 0; f < ci->parents_found; ++f) {
-                if (ci->paln[static_cast<size_t>(f)][static_cast<size_t>(i + j)] != '-')
-                  {
-                    ++pnt[static_cast<size_t>(f)];
-                  }
-              }
-            }
-
-          print_alignment_row(cli->fp_uchimealns, 'Q', qpos + 1,
-                  View<char>{&ci->qaln[static_cast<size_t>(i)], static_cast<std::size_t>(w)}, qpos + qnt);
-
-          for (int f = 0; f < ci->parents_found; ++f)
-            {
-              print_alignment_row(cli->fp_uchimealns, static_cast<char>('A' + f),
-                      ppos[static_cast<size_t>(f)] + 1,
-                      View<char>{&ci->paln[static_cast<size_t>(f)][static_cast<size_t>(i)], static_cast<std::size_t>(w)},
-                      ppos[static_cast<size_t>(f)] + pnt[static_cast<size_t>(f)]);
-            }
-
-          print_annotation_row(cli->fp_uchimealns, "Diffs   ",
-                  View<char>{&ci->diffs[static_cast<size_t>(i)], static_cast<std::size_t>(w)});
-          print_annotation_row(cli->fp_uchimealns, "Model   ",
-                  View<char>{&ci->model[static_cast<size_t>(i)], static_cast<std::size_t>(w)});
-          fprint(cli->fp_uchimealns, '\n');
-
-          rest -= width;
-          qpos += qnt;
-          for (int f = 0; f < ci->parents_found; ++f) {
-            ppos[static_cast<size_t>(f)] += pnt[static_cast<size_t>(f)];
-          }
-        }
-
-      fprint(cli->fp_uchimealns, "Ids.  QA ");
-      std::fprintf(cli->fp_uchimealns, "%.2f", QA);
-      fprint(cli->fp_uchimealns, "%, QB ");
-      std::fprintf(cli->fp_uchimealns, "%.2f", QB);
-      fprint(cli->fp_uchimealns, "%, QC ");
-      std::fprintf(cli->fp_uchimealns, "%.2f", QC);
-      fprint(cli->fp_uchimealns, "%, QT ");
-      std::fprintf(cli->fp_uchimealns, "%.2f", QT);
-      fprint(cli->fp_uchimealns, "%, QModel ");
-      std::fprintf(cli->fp_uchimealns, "%.2f", QM);
-      fprint(cli->fp_uchimealns, "%, Div. ");
-      std::fprintf(cli->fp_uchimealns, "%+.2f", divfrac);
-      fprint(cli->fp_uchimealns, "%\n");
-    }
-
-  if (parameters.opt_tabbedout != nullptr)
-    {
-      std::fprintf(cli->fp_uchimeout, "%.4f", 99.9999);
-      fprint(cli->fp_uchimeout, '\t');
-
-      header_fprint_strip(cli->fp_uchimeout,
-                          ci->query_head,
-                          attributes_to_strip(parameters));
-      fprint(cli->fp_uchimeout, '\t');
-      header_fprint_strip(cli->fp_uchimeout,
-                          db.header_view(static_cast<uint64_t>(seqno_a)),
-                          attributes_to_strip(parameters));
-      fprint(cli->fp_uchimeout, '\t');
-      header_fprint_strip(cli->fp_uchimeout,
-                          db.header_view(static_cast<uint64_t>(seqno_b)),
-                          attributes_to_strip(parameters));
-      fprint(cli->fp_uchimeout, '\t');
-      if (seqno_c >= 0)
-        {
-          header_fprint_strip(cli->fp_uchimeout,
-                              db.header_view(static_cast<uint64_t>(seqno_c)),
-                              attributes_to_strip(parameters));
-        }
-      else
-        {
-          fprint(cli->fp_uchimeout, '*');
-        }
-      fprint(cli->fp_uchimeout, '\t');
-
-      std::fprintf(cli->fp_uchimeout,
-              "%.2f\t%.2f\t%.2f\t%.2f\t%.2f\t"
-              "%d\t%d\t%d\t%d\t%d\t%d\t%.2f\t%c\n",
-              QM,
-              QA,
-              QB,
-              QC,
-              QT,
-              0, /* ignore, left yes */
-              0, /* ignore, left no */
-              0, /* ignore, left abstain */
-              0, /* ignore, right yes */
-              0, /* ignore, right no */
-              0, /* ignore, right abstain */
-              0.00,
-              status == Status::chimeric ? 'Y' : (status == Status::low_score ? 'N' : '?'));
-    }
+  ci->report.parent_a = seqno_a;
+  ci->report.parent_b = seqno_b;
+  ci->report.parent_c = seqno_c;
+  ci->report.id_query_model = QM;
+  ci->report.id_query_a = QA;
+  ci->report.id_query_b = QB;
+  ci->report.id_query_c = QC;
+  ci->report.id_query_top = QT;
+  ci->report.divergence_percent = divfrac;
 
   return status;
 }
 
 
-auto eval_parents(struct chimera_info_s * ci, struct chimera_cli_state_s * cli, struct Database const & db) -> Status
+auto eval_parents(struct chimera_info_s * ci, struct Database const & db) -> Status
 {
   struct Parameters const & parameters = *ci->parameters;
   auto status = Status::no_alignment;
@@ -1813,211 +1819,402 @@ auto eval_parents(struct chimera_info_s * ci, struct chimera_cli_state_s * cli, 
                     (status == Status::low_score ? 'N' : '?');
         }
 
-      /* print alignment */
-
-      /* CLI-only alignment/tabbed output; the library path (cli == nullptr)
-         has already populated the API result above and writes no files. */
-      if (cli == nullptr)
-        {
-          return status;
-        }
-
-      std::unique_lock<std::mutex> output_lock(cli->mutex_output);
-
-      if ((parameters.opt_uchimealns != nullptr) and (status == Status::chimeric))
-        {
-          fprint(cli->fp_uchimealns, '\n');
-          fprint(cli->fp_uchimealns, "----------------------------------------"
-                                     "--------------------------------\n");
-          fprint(cli->fp_uchimealns, "Query   (");
-          fprint_integer(cli->fp_uchimealns, ci->query_len, 5);
-          fprint(cli->fp_uchimealns, " nt) ");
-
-          header_fprint_strip(cli->fp_uchimealns,
-                              ci->query_head,
-                              attributes_to_strip(parameters));
-
-          fprint(cli->fp_uchimealns, "\nParentA (");
-          fprint_integer(cli->fp_uchimealns, db.getsequencelen(static_cast<uint64_t>(seqno_a)), 5);
-          fprint(cli->fp_uchimealns, " nt) ");
-          header_fprint_strip(cli->fp_uchimealns,
-                              db.header_view(static_cast<uint64_t>(seqno_a)),
-                              attributes_to_strip(parameters));
-
-          fprint(cli->fp_uchimealns, "\nParentB (");
-          fprint_integer(cli->fp_uchimealns, db.getsequencelen(static_cast<uint64_t>(seqno_b)), 5);
-          fprint(cli->fp_uchimealns, " nt) ");
-          header_fprint_strip(cli->fp_uchimealns,
-                              db.header_view(static_cast<uint64_t>(seqno_b)),
-                              attributes_to_strip(parameters));
-          fprint(cli->fp_uchimealns, "\n\n");
-
-          auto const width = parameters.opt_alignwidth > 0 ? parameters.opt_alignwidth : alnlen;
-          auto qpos = 0;
-          auto p1pos = 0;
-          auto p2pos = 0;
-          auto rest = alnlen;
-
-          for (auto i = 0; i < alnlen; i += width)
-            {
-              /* count non-gap symbols on current line */
-
-              auto qnt = 0;
-              auto p1nt = 0;
-              auto p2nt = 0;
-
-              auto const w = std::min(rest, width);
-
-              for (auto j = 0; j < w; ++j)
-                {
-                  if (ci->qaln[static_cast<size_t>(i + j)] != '-')
-                    {
-                      ++qnt;
-                    }
-                  if (ci->paln[0][static_cast<size_t>(i + j)] != '-')
-                    {
-                      ++p1nt;
-                    }
-                  if (ci->paln[1][static_cast<size_t>(i + j)] != '-')
-                    {
-                      ++p2nt;
-                    }
-                }
-
-              auto const parent_a_row = View<char>{&ci->paln[0][static_cast<size_t>(i)], static_cast<std::size_t>(w)};
-              auto const parent_b_row = View<char>{&ci->paln[1][static_cast<size_t>(i)], static_cast<std::size_t>(w)};
-              auto const query_row = View<char>{&ci->qaln[static_cast<size_t>(i)], static_cast<std::size_t>(w)};
-
-              if (not best_is_reverse)
-                {
-                  print_alignment_row(cli->fp_uchimealns, 'A', p1pos + 1, parent_a_row, p1pos + p1nt);
-                  print_alignment_row(cli->fp_uchimealns, 'Q', qpos + 1, query_row, qpos + qnt);
-                  print_alignment_row(cli->fp_uchimealns, 'B', p2pos + 1, parent_b_row, p2pos + p2nt);
-                }
-              else
-                {
-                  print_alignment_row(cli->fp_uchimealns, 'A', p2pos + 1, parent_b_row, p2pos + p2nt);
-                  print_alignment_row(cli->fp_uchimealns, 'Q', qpos + 1, query_row, qpos + qnt);
-                  print_alignment_row(cli->fp_uchimealns, 'B', p1pos + 1, parent_a_row, p1pos + p1nt);
-                }
-
-              print_annotation_row(cli->fp_uchimealns, "Diffs   ",
-                      View<char>{&ci->diffs[static_cast<size_t>(i)], static_cast<std::size_t>(w)});
-              print_annotation_row(cli->fp_uchimealns, "Votes   ",
-                      View<char>{&ci->votes[static_cast<size_t>(i)], static_cast<std::size_t>(w)});
-              print_annotation_row(cli->fp_uchimealns, "Model   ",
-                      View<char>{&ci->model[static_cast<size_t>(i)], static_cast<std::size_t>(w)});
-              fprint(cli->fp_uchimealns, '\n');
-
-              qpos += qnt;
-              p1pos += p1nt;
-              p2pos += p2nt;
-              rest -= width;
-            }
-
-          fprint(cli->fp_uchimealns, "Ids.  QA ");
-          std::fprintf(cli->fp_uchimealns, "%.1f", QA);
-          fprint(cli->fp_uchimealns, "%, QB ");
-          std::fprintf(cli->fp_uchimealns, "%.1f", QB);
-          fprint(cli->fp_uchimealns, "%, AB ");
-          std::fprintf(cli->fp_uchimealns, "%.1f", AB);
-          fprint(cli->fp_uchimealns, "%, QModel ");
-          std::fprintf(cli->fp_uchimealns, "%.1f", QM);
-          fprint(cli->fp_uchimealns, "%, Div. ");
-          std::fprintf(cli->fp_uchimealns, "%+.1f", divfrac);
-          fprint(cli->fp_uchimealns, "%\n");
-
-          fprint(cli->fp_uchimealns, "Diffs Left ");
-          fprint_integer(cli->fp_uchimealns, sumL);
-          fprint(cli->fp_uchimealns, ": N ");
-          fprint_integer(cli->fp_uchimealns, best_left_n);
-          fprint(cli->fp_uchimealns, ", A ");
-          fprint_integer(cli->fp_uchimealns, best_left_a);
-          fprint(cli->fp_uchimealns, ", Y ");
-          fprint_integer(cli->fp_uchimealns, best_left_y);
-          fprint(cli->fp_uchimealns, " (");
-          std::fprintf(cli->fp_uchimealns, "%.1f", 100.0 * best_left_y / sumL);
-          fprint(cli->fp_uchimealns, "%); Right ");
-          fprint_integer(cli->fp_uchimealns, sumR);
-          fprint(cli->fp_uchimealns, ": N ");
-          fprint_integer(cli->fp_uchimealns, best_right_n);
-          fprint(cli->fp_uchimealns, ", A ");
-          fprint_integer(cli->fp_uchimealns, best_right_a);
-          fprint(cli->fp_uchimealns, ", Y ");
-          fprint_integer(cli->fp_uchimealns, best_right_y);
-          fprint(cli->fp_uchimealns, " (");
-          std::fprintf(cli->fp_uchimealns, "%.1f", 100.0 * best_right_y / sumR);
-          fprint(cli->fp_uchimealns, "%), Score ");
-          std::fprintf(cli->fp_uchimealns, "%.4f", best_h);
-          fprint(cli->fp_uchimealns, '\n');
-        }
-
-      if (parameters.opt_uchimeout != nullptr)
-        {
-          std::fprintf(cli->fp_uchimeout, "%.4f", best_h);
-          fprint(cli->fp_uchimeout, '\t');
-
-          header_fprint_strip(cli->fp_uchimeout,
-                              ci->query_head,
-                              attributes_to_strip(parameters));
-          fprint(cli->fp_uchimeout, '\t');
-          header_fprint_strip(cli->fp_uchimeout,
-                              db.header_view(static_cast<uint64_t>(seqno_a)),
-                              attributes_to_strip(parameters));
-          fprint(cli->fp_uchimeout, '\t');
-          header_fprint_strip(cli->fp_uchimeout,
-                              db.header_view(static_cast<uint64_t>(seqno_b)),
-                              attributes_to_strip(parameters));
-          fprint(cli->fp_uchimeout, '\t');
-
-          if (parameters.opt_uchimeout5 == 0)
-            {
-              if (QA >= QB)
-                {
-                  header_fprint_strip(cli->fp_uchimeout,
-                                      db.header_view(static_cast<uint64_t>(seqno_a)),
-                                      attributes_to_strip(parameters));
-                }
-              else
-                {
-                  header_fprint_strip(cli->fp_uchimeout,
-                                      db.header_view(static_cast<uint64_t>(seqno_b)),
-                                      attributes_to_strip(parameters));
-                }
-              fprint(cli->fp_uchimeout, '\t');
-            }
-
-          std::fprintf(cli->fp_uchimeout, "%.1f", QM);
-          fprint(cli->fp_uchimeout, '\t');
-          std::fprintf(cli->fp_uchimeout, "%.1f", QA);
-          fprint(cli->fp_uchimeout, '\t');
-          std::fprintf(cli->fp_uchimeout, "%.1f", QB);
-          fprint(cli->fp_uchimeout, '\t');
-          std::fprintf(cli->fp_uchimeout, "%.1f", AB);
-          fprint(cli->fp_uchimeout, '\t');
-          std::fprintf(cli->fp_uchimeout, "%.1f", QT);
-          fprint(cli->fp_uchimeout, '\t');
-          fprint_integer(cli->fp_uchimeout, best_left_y);
-          fprint(cli->fp_uchimeout, '\t');
-          fprint_integer(cli->fp_uchimeout, best_left_n);
-          fprint(cli->fp_uchimeout, '\t');
-          fprint_integer(cli->fp_uchimeout, best_left_a);
-          fprint(cli->fp_uchimeout, '\t');
-          fprint_integer(cli->fp_uchimeout, best_right_y);
-          fprint(cli->fp_uchimeout, '\t');
-          fprint_integer(cli->fp_uchimeout, best_right_n);
-          fprint(cli->fp_uchimeout, '\t');
-          fprint_integer(cli->fp_uchimeout, best_right_a);
-          fprint(cli->fp_uchimeout, '\t');
-          std::fprintf(cli->fp_uchimeout, "%.1f", divdiff);
-          fprint(cli->fp_uchimeout, '\t');
-          fprint(cli->fp_uchimeout, status == Status::chimeric ? 'Y' : (status == Status::low_score ? 'N' : '?'));
-          fprint(cli->fp_uchimeout, '\n');
-        }
-      output_lock.unlock();
+      ci->report.parent_a = seqno_a;
+      ci->report.parent_b = seqno_b;
+      ci->report.parents_swapped = best_is_reverse;
+      ci->report.id_query_model = QM;
+      ci->report.id_query_a = QA;
+      ci->report.id_query_b = QB;
+      ci->report.id_a_b = AB;
+      ci->report.id_query_top = QT;
+      ci->report.divergence = divdiff;
+      ci->report.divergence_percent = divfrac;
+      ci->report.left_yes = best_left_y;
+      ci->report.left_no = best_left_n;
+      ci->report.left_abstain = best_left_a;
+      ci->report.right_yes = best_right_y;
+      ci->report.right_no = best_right_n;
+      ci->report.right_abstain = best_right_a;
     }
 
   return status;
+}
+
+
+/* The --alnout and --tabbedout records of one --chimeras_denovo query, from
+   the figures and rows its result carries. Called with the output lock
+   held, only when eval_parents_long() ran (it always reports a chimera). */
+auto print_report_long(struct chimera_cli_state_s const & cli,
+                       struct chimera_query_result_s const & result,
+                       struct Database const & db) -> void
+{
+  struct Parameters const & parameters = cli.detection_parameters;
+  auto const & report = result.report;
+  auto const & alignment = result.alignment;
+  auto const status = result.status;
+  auto const alnlen = static_cast<int>(alignment.query.size());
+  auto const parent_count = static_cast<int>(alignment.parents.size());
+
+  if ((parameters.opt_alnout != nullptr) and (status == Status::chimeric))
+    {
+      fprint(cli.fp_uchimealns, '\n');
+      fprint(cli.fp_uchimealns, "----------------------------------------"
+                                 "--------------------------------\n");
+      fprint(cli.fp_uchimealns, "Query   (");
+      fprint_integer(cli.fp_uchimealns, result.sequence.size(), 5);
+      fprint(cli.fp_uchimealns, " nt) ");
+      header_fprint_strip(cli.fp_uchimealns,
+                          result.header,
+                          attributes_to_strip(parameters));
+
+      if (parent_count > maxparents)  // 20 parents max ('A' to 'U')
+        {
+          fatal("Internal error: chimera parents_found exceeds maxparents");
+        }
+      for (int f = 0; f < parent_count; ++f)
+        {
+          int const parent_seqno = alignment.parent_seqnos[static_cast<size_t>(f)];
+          fprint(cli.fp_uchimealns, "\nParent");
+          fprint(cli.fp_uchimealns, static_cast<char>('A' + f));
+          fprint(cli.fp_uchimealns, " (");
+          fprint_integer(cli.fp_uchimealns, db.getsequencelen(static_cast<uint64_t>(parent_seqno)), 5);
+          fprint(cli.fp_uchimealns, " nt) ");
+          header_fprint_strip(cli.fp_uchimealns,
+                              db.header_view(static_cast<uint64_t>(parent_seqno)),
+                              attributes_to_strip(parameters));
+        }
+
+      fprint(cli.fp_uchimealns, "\n\n");
+
+
+      int const width = parameters.opt_alignwidth > 0 ? parameters.opt_alignwidth : alnlen;
+      int qpos = 0;
+      std::array<int, maxparents> ppos {{}};
+      int rest = alnlen;
+
+      for (int i = 0; i < alnlen; i += width)
+        {
+          /* count non-gap symbols on current line */
+
+          int qnt = 0;
+          std::array<int, maxparents> pnt {{}};
+
+          int const w = std::min(rest, width);
+
+          for (int j = 0; j < w; ++j)
+            {
+              if (alignment.query[static_cast<size_t>(i + j)] != '-')
+                {
+                  ++qnt;
+                }
+
+              for (int f = 0; f < parent_count; ++f) {
+                if (alignment.parents[static_cast<size_t>(f)][static_cast<size_t>(i + j)] != '-')
+                  {
+                    ++pnt[static_cast<size_t>(f)];
+                  }
+              }
+            }
+
+          print_alignment_row(cli.fp_uchimealns, 'Q', qpos + 1,
+                  View<char>{&alignment.query[static_cast<size_t>(i)], static_cast<std::size_t>(w)}, qpos + qnt);
+
+          for (int f = 0; f < parent_count; ++f)
+            {
+              print_alignment_row(cli.fp_uchimealns, static_cast<char>('A' + f),
+                      ppos[static_cast<size_t>(f)] + 1,
+                      View<char>{&alignment.parents[static_cast<size_t>(f)][static_cast<size_t>(i)], static_cast<std::size_t>(w)},
+                      ppos[static_cast<size_t>(f)] + pnt[static_cast<size_t>(f)]);
+            }
+
+          print_annotation_row(cli.fp_uchimealns, "Diffs   ",
+                  View<char>{&alignment.diffs[static_cast<size_t>(i)], static_cast<std::size_t>(w)});
+          print_annotation_row(cli.fp_uchimealns, "Model   ",
+                  View<char>{&alignment.model[static_cast<size_t>(i)], static_cast<std::size_t>(w)});
+          fprint(cli.fp_uchimealns, '\n');
+
+          rest -= width;
+          qpos += qnt;
+          for (int f = 0; f < parent_count; ++f) {
+            ppos[static_cast<size_t>(f)] += pnt[static_cast<size_t>(f)];
+          }
+        }
+
+      fprint(cli.fp_uchimealns, "Ids.  QA ");
+      std::fprintf(cli.fp_uchimealns, "%.2f", report.id_query_a);
+      fprint(cli.fp_uchimealns, "%, QB ");
+      std::fprintf(cli.fp_uchimealns, "%.2f", report.id_query_b);
+      fprint(cli.fp_uchimealns, "%, QC ");
+      std::fprintf(cli.fp_uchimealns, "%.2f", report.id_query_c);
+      fprint(cli.fp_uchimealns, "%, QT ");
+      std::fprintf(cli.fp_uchimealns, "%.2f", report.id_query_top);
+      fprint(cli.fp_uchimealns, "%, QModel ");
+      std::fprintf(cli.fp_uchimealns, "%.2f", report.id_query_model);
+      fprint(cli.fp_uchimealns, "%, Div. ");
+      std::fprintf(cli.fp_uchimealns, "%+.2f", report.divergence_percent);
+      fprint(cli.fp_uchimealns, "%\n");
+    }
+
+  if (parameters.opt_tabbedout != nullptr)
+    {
+      std::fprintf(cli.fp_uchimeout, "%.4f", 99.9999);
+      fprint(cli.fp_uchimeout, '\t');
+
+      header_fprint_strip(cli.fp_uchimeout,
+                          result.header,
+                          attributes_to_strip(parameters));
+      fprint(cli.fp_uchimeout, '\t');
+      header_fprint_strip(cli.fp_uchimeout,
+                          db.header_view(static_cast<uint64_t>(report.parent_a)),
+                          attributes_to_strip(parameters));
+      fprint(cli.fp_uchimeout, '\t');
+      header_fprint_strip(cli.fp_uchimeout,
+                          db.header_view(static_cast<uint64_t>(report.parent_b)),
+                          attributes_to_strip(parameters));
+      fprint(cli.fp_uchimeout, '\t');
+      if (report.parent_c >= 0)
+        {
+          header_fprint_strip(cli.fp_uchimeout,
+                              db.header_view(static_cast<uint64_t>(report.parent_c)),
+                              attributes_to_strip(parameters));
+        }
+      else
+        {
+          fprint(cli.fp_uchimeout, '*');
+        }
+      fprint(cli.fp_uchimeout, '\t');
+
+      std::fprintf(cli.fp_uchimeout,
+              "%.2f\t%.2f\t%.2f\t%.2f\t%.2f\t"
+              "%d\t%d\t%d\t%d\t%d\t%d\t%.2f\t%c\n",
+              report.id_query_model,
+              report.id_query_a,
+              report.id_query_b,
+              report.id_query_c,
+              report.id_query_top,
+              0, /* ignore, left yes */
+              0, /* ignore, left no */
+              0, /* ignore, left abstain */
+              0, /* ignore, right yes */
+              0, /* ignore, right no */
+              0, /* ignore, right abstain */
+              0.00,
+              status == Status::chimeric ? 'Y' : (status == Status::low_score ? 'N' : '?'));
+    }
+
+}
+
+
+/* The --uchimealns and --uchimeout records of one uchime query, from the
+   figures and rows its result carries. Called with the output lock held,
+   only when eval_parents() scored the query (status low_score or higher); a
+   query with no parents or no alignment gets its --uchimeout line from
+   output_query_result instead. */
+auto print_report(struct chimera_cli_state_s const & cli,
+                  struct chimera_query_result_s const & result,
+                  struct Database const & db) -> void
+{
+  struct Parameters const & parameters = cli.detection_parameters;
+  auto const & report = result.report;
+  auto const & alignment = result.alignment;
+  auto const status = result.status;
+  int const sumL = report.left_no + report.left_abstain + report.left_yes;
+  int const sumR = report.right_no + report.right_abstain + report.right_yes;
+
+  /* print alignment */
+
+  if ((parameters.opt_uchimealns != nullptr) and (status == Status::chimeric))
+    {
+      fprint(cli.fp_uchimealns, '\n');
+      fprint(cli.fp_uchimealns, "----------------------------------------"
+                                 "--------------------------------\n");
+      fprint(cli.fp_uchimealns, "Query   (");
+      fprint_integer(cli.fp_uchimealns, result.sequence.size(), 5);
+      fprint(cli.fp_uchimealns, " nt) ");
+
+      header_fprint_strip(cli.fp_uchimealns,
+                          result.header,
+                          attributes_to_strip(parameters));
+
+      fprint(cli.fp_uchimealns, "\nParentA (");
+      fprint_integer(cli.fp_uchimealns, db.getsequencelen(static_cast<uint64_t>(report.parent_a)), 5);
+      fprint(cli.fp_uchimealns, " nt) ");
+      header_fprint_strip(cli.fp_uchimealns,
+                          db.header_view(static_cast<uint64_t>(report.parent_a)),
+                          attributes_to_strip(parameters));
+
+      fprint(cli.fp_uchimealns, "\nParentB (");
+      fprint_integer(cli.fp_uchimealns, db.getsequencelen(static_cast<uint64_t>(report.parent_b)), 5);
+      fprint(cli.fp_uchimealns, " nt) ");
+      header_fprint_strip(cli.fp_uchimealns,
+                          db.header_view(static_cast<uint64_t>(report.parent_b)),
+                          attributes_to_strip(parameters));
+      fprint(cli.fp_uchimealns, "\n\n");
+
+      auto const span = query_column_span(alignment.query);
+      auto const spanlen = span.last - span.first;
+      auto const width = parameters.opt_alignwidth > 0 ? parameters.opt_alignwidth : spanlen;
+      auto qpos = 0;
+      auto p1pos = residues_before(alignment.parents[0], span.first);
+      auto p2pos = residues_before(alignment.parents[1], span.first);
+      auto rest = spanlen;
+
+      for (auto i = span.first; i < span.last; i += width)
+        {
+          /* count non-gap symbols on current line */
+
+          auto qnt = 0;
+          auto p1nt = 0;
+          auto p2nt = 0;
+
+          auto const w = std::min(rest, width);
+
+          for (auto j = 0; j < w; ++j)
+            {
+              if (alignment.query[static_cast<size_t>(i + j)] != '-')
+                {
+                  ++qnt;
+                }
+              if (alignment.parents[0][static_cast<size_t>(i + j)] != '-')
+                {
+                  ++p1nt;
+                }
+              if (alignment.parents[1][static_cast<size_t>(i + j)] != '-')
+                {
+                  ++p2nt;
+                }
+            }
+
+          auto const parent_a_row = View<char>{&alignment.parents[0][static_cast<size_t>(i)], static_cast<std::size_t>(w)};
+          auto const parent_b_row = View<char>{&alignment.parents[1][static_cast<size_t>(i)], static_cast<std::size_t>(w)};
+          auto const query_row = View<char>{&alignment.query[static_cast<size_t>(i)], static_cast<std::size_t>(w)};
+
+          if (not report.parents_swapped)
+            {
+              print_alignment_row(cli.fp_uchimealns, 'A', p1pos + 1, parent_a_row, p1pos + p1nt);
+              print_alignment_row(cli.fp_uchimealns, 'Q', qpos + 1, query_row, qpos + qnt);
+              print_alignment_row(cli.fp_uchimealns, 'B', p2pos + 1, parent_b_row, p2pos + p2nt);
+            }
+          else
+            {
+              print_alignment_row(cli.fp_uchimealns, 'A', p2pos + 1, parent_b_row, p2pos + p2nt);
+              print_alignment_row(cli.fp_uchimealns, 'Q', qpos + 1, query_row, qpos + qnt);
+              print_alignment_row(cli.fp_uchimealns, 'B', p1pos + 1, parent_a_row, p1pos + p1nt);
+            }
+
+          print_annotation_row(cli.fp_uchimealns, "Diffs   ",
+                  View<char>{&alignment.diffs[static_cast<size_t>(i)], static_cast<std::size_t>(w)});
+          print_annotation_row(cli.fp_uchimealns, "Votes   ",
+                  View<char>{&alignment.votes[static_cast<size_t>(i)], static_cast<std::size_t>(w)});
+          print_annotation_row(cli.fp_uchimealns, "Model   ",
+                  View<char>{&alignment.model[static_cast<size_t>(i)], static_cast<std::size_t>(w)});
+          fprint(cli.fp_uchimealns, '\n');
+
+          qpos += qnt;
+          p1pos += p1nt;
+          p2pos += p2nt;
+          rest -= width;
+        }
+
+      fprint(cli.fp_uchimealns, "Ids.  QA ");
+      std::fprintf(cli.fp_uchimealns, "%.1f", report.id_query_a);
+      fprint(cli.fp_uchimealns, "%, QB ");
+      std::fprintf(cli.fp_uchimealns, "%.1f", report.id_query_b);
+      fprint(cli.fp_uchimealns, "%, AB ");
+      std::fprintf(cli.fp_uchimealns, "%.1f", report.id_a_b);
+      fprint(cli.fp_uchimealns, "%, QModel ");
+      std::fprintf(cli.fp_uchimealns, "%.1f", report.id_query_model);
+      fprint(cli.fp_uchimealns, "%, Div. ");
+      std::fprintf(cli.fp_uchimealns, "%+.1f", report.divergence_percent);
+      fprint(cli.fp_uchimealns, "%\n");
+
+      fprint(cli.fp_uchimealns, "Diffs Left ");
+      fprint_integer(cli.fp_uchimealns, sumL);
+      fprint(cli.fp_uchimealns, ": N ");
+      fprint_integer(cli.fp_uchimealns, report.left_no);
+      fprint(cli.fp_uchimealns, ", A ");
+      fprint_integer(cli.fp_uchimealns, report.left_abstain);
+      fprint(cli.fp_uchimealns, ", Y ");
+      fprint_integer(cli.fp_uchimealns, report.left_yes);
+      fprint(cli.fp_uchimealns, " (");
+      std::fprintf(cli.fp_uchimealns, "%.1f", 100.0 * report.left_yes / sumL);
+      fprint(cli.fp_uchimealns, "%); Right ");
+      fprint_integer(cli.fp_uchimealns, sumR);
+      fprint(cli.fp_uchimealns, ": N ");
+      fprint_integer(cli.fp_uchimealns, report.right_no);
+      fprint(cli.fp_uchimealns, ", A ");
+      fprint_integer(cli.fp_uchimealns, report.right_abstain);
+      fprint(cli.fp_uchimealns, ", Y ");
+      fprint_integer(cli.fp_uchimealns, report.right_yes);
+      fprint(cli.fp_uchimealns, " (");
+      std::fprintf(cli.fp_uchimealns, "%.1f", 100.0 * report.right_yes / sumR);
+      fprint(cli.fp_uchimealns, "%), Score ");
+      std::fprintf(cli.fp_uchimealns, "%.4f", result.best_h);
+      fprint(cli.fp_uchimealns, '\n');
+    }
+
+  if (parameters.opt_uchimeout != nullptr)
+    {
+      std::fprintf(cli.fp_uchimeout, "%.4f", result.best_h);
+      fprint(cli.fp_uchimeout, '\t');
+
+      header_fprint_strip(cli.fp_uchimeout,
+                          result.header,
+                          attributes_to_strip(parameters));
+      fprint(cli.fp_uchimeout, '\t');
+      header_fprint_strip(cli.fp_uchimeout,
+                          db.header_view(static_cast<uint64_t>(report.parent_a)),
+                          attributes_to_strip(parameters));
+      fprint(cli.fp_uchimeout, '\t');
+      header_fprint_strip(cli.fp_uchimeout,
+                          db.header_view(static_cast<uint64_t>(report.parent_b)),
+                          attributes_to_strip(parameters));
+      fprint(cli.fp_uchimeout, '\t');
+
+      if (not parameters.opt_uchimeout5)
+        {
+          if (report.id_query_a >= report.id_query_b)
+            {
+              header_fprint_strip(cli.fp_uchimeout,
+                                  db.header_view(static_cast<uint64_t>(report.parent_a)),
+                                  attributes_to_strip(parameters));
+            }
+          else
+            {
+              header_fprint_strip(cli.fp_uchimeout,
+                                  db.header_view(static_cast<uint64_t>(report.parent_b)),
+                                  attributes_to_strip(parameters));
+            }
+          fprint(cli.fp_uchimeout, '\t');
+        }
+
+      std::fprintf(cli.fp_uchimeout, "%.1f", report.id_query_model);
+      fprint(cli.fp_uchimeout, '\t');
+      std::fprintf(cli.fp_uchimeout, "%.1f", report.id_query_a);
+      fprint(cli.fp_uchimeout, '\t');
+      std::fprintf(cli.fp_uchimeout, "%.1f", report.id_query_b);
+      fprint(cli.fp_uchimeout, '\t');
+      std::fprintf(cli.fp_uchimeout, "%.1f", report.id_a_b);
+      fprint(cli.fp_uchimeout, '\t');
+      std::fprintf(cli.fp_uchimeout, "%.1f", report.id_query_top);
+      fprint(cli.fp_uchimeout, '\t');
+      fprint_integer(cli.fp_uchimeout, report.left_yes);
+      fprint(cli.fp_uchimeout, '\t');
+      fprint_integer(cli.fp_uchimeout, report.left_no);
+      fprint(cli.fp_uchimeout, '\t');
+      fprint_integer(cli.fp_uchimeout, report.left_abstain);
+      fprint(cli.fp_uchimeout, '\t');
+      fprint_integer(cli.fp_uchimeout, report.right_yes);
+      fprint(cli.fp_uchimeout, '\t');
+      fprint_integer(cli.fp_uchimeout, report.right_no);
+      fprint(cli.fp_uchimeout, '\t');
+      fprint_integer(cli.fp_uchimeout, report.right_abstain);
+      fprint(cli.fp_uchimeout, '\t');
+      std::fprintf(cli.fp_uchimeout, "%.1f", report.divergence);
+      fprint(cli.fp_uchimeout, '\t');
+      fprint(cli.fp_uchimeout, status == Status::chimeric ? 'Y' : (status == Status::low_score ? 'N' : '?'));
+      fprint(cli.fp_uchimeout, '\n');
+    }
 }
 }  // anonymous namespace
 
@@ -2027,17 +2224,14 @@ static auto query_init(struct searchinfo_s * search_info, int const tophits,
                        struct Parameters const & parameters,
                        struct Dbindex const & dbindex) -> void
 {
-  static constexpr auto overflow_padding = 16U;  // 16 * sizeof(short) = 32 bytes
   search_info->parameters = &parameters;  /* searchcore reads config through the si (E1) */
   search_info->dbindex = &dbindex;  /* searchcore reads the k-mer index through the si */
   search_info->db = &db;  /* searchcore reads the sequences through the si */
   search_info->hits_v.resize(static_cast<size_t>(tophits));
-  search_info->kmers_v.reserve(db.getsequencecount() + overflow_padding);
-  search_info->kmers_v.resize(db.getsequencecount());
+  /* no kmers_v and no aligner (s): the part borrows ci->kmer_counters and
+     ci->part_aligner while it is searched */
   search_info->hit_count = 0;
   /* search_info->uh (a Uniquer value member) is ready to use as default-constructed */
-  // scoring.n_mismatch is always false: no chimera command accepts --n_mismatch
-  search_info->s.reset(search16_init(scoring_from_options(parameters)));
   search_info->m = Minheap(tophits);
 }
 
@@ -2098,6 +2292,13 @@ auto chimera_thread_init(struct chimera_info_s * ci, int const tophits,
   ci->tophits = tophits;
   ci->parts_ready = 0;
 
+  /* headroom past the logical end for the SIMD counter stores */
+  static constexpr auto overflow_padding = 16U;  // 16 * sizeof(short) = 32 bytes
+  ci->kmer_counters.reserve(db.getsequencecount() + overflow_padding);
+  ci->kmer_counters.resize(db.getsequencecount());
+  // scoring.n_mismatch is always false: no chimera command accepts --n_mismatch
+  ci->part_aligner.reset(search16_init(scoring_from_options(parameters)));
+
   // scoring.n_mismatch is always false: no chimera command accepts --n_mismatch
   ci->s.reset(search16_init(scoring_from_options(parameters)));
 }
@@ -2106,11 +2307,48 @@ auto chimera_thread_init(struct chimera_info_s * ci, int const tophits,
 auto chimera_thread_exit(struct chimera_info_s * ci) -> void
 {
   ci->s.reset();
+  ci->part_aligner.reset();
 
   for (auto & a_search_info : ci->si) {
     query_exit(a_search_info);
   }
 }
+}  // anonymous namespace
+
+
+/* Lends a thread's k-mer counters and part aligner (see kmer_counters and
+   part_aligner) to one part search, and takes them back when the search is
+   over, also when fatal() throws (library sessions), so that the next
+   query finds them where it expects them. Swaps: they keep the reserved
+   headroom and the grown buffers, and cost nothing. */
+namespace {
+class PartSearchLoan
+{
+public:
+  PartSearchLoan(struct chimera_info_s & lender, struct searchinfo_s & borrower) noexcept
+    : lender_(lender), borrower_(borrower)
+  {
+    swap_both();
+  }
+  ~PartSearchLoan()
+  {
+    swap_both();
+  }
+  PartSearchLoan(PartSearchLoan const &) = delete;
+  PartSearchLoan(PartSearchLoan &&) = delete;
+  auto operator=(PartSearchLoan const &) -> PartSearchLoan & = delete;
+  auto operator=(PartSearchLoan &&) -> PartSearchLoan & = delete;
+
+private:
+  auto swap_both() noexcept -> void
+  {
+    borrower_.kmers_v.swap(lender_.kmer_counters);
+    borrower_.s.swap(lender_.part_aligner);
+  }
+
+  struct chimera_info_s & lender_;
+  struct searchinfo_s & borrower_;
+};
 }  // anonymous namespace
 
 
@@ -2122,7 +2360,6 @@ auto chimera_thread_exit(struct chimera_info_s * ci) -> void
 static auto chimera_process_query(struct chimera_info_s * ci,
                                   std::vector<struct hit> & allhits_list,
                                   LinearMemoryAligner & lma,
-                                  struct chimera_cli_state_s * cli,
                                   struct Database const & db) -> Status
 {
   struct Parameters const & parameters = *ci->parameters;
@@ -2149,7 +2386,10 @@ static auto chimera_process_query(struct chimera_info_s * ci,
       std::vector<struct hit> hits;
       for (auto i = 0; i < ci->parts; ++i)
         {
-          search_onequery(&ci->si[static_cast<size_t>(i)], parameters.opt_qmask);
+          {
+            PartSearchLoan const loan(*ci, ci->si[static_cast<size_t>(i)]);
+            search_onequery(&ci->si[static_cast<size_t>(i)], parameters.opt_qmask);
+          }
           search_joinhits(&ci->si[static_cast<size_t>(i)], nullptr, hits);
           for (auto & hit : hits) {
             if (hit.accepted and allhits_count < maxcandidates)
@@ -2250,21 +2490,275 @@ static auto chimera_process_query(struct chimera_info_s * ci,
       /* long high-quality reads */
       if (find_best_parents_long(ci) != 0)
         {
-          return eval_parents_long(ci, cli, db);
+          return eval_parents_long(ci, db);
         }
       return Status::no_parents;
     }
   if (find_best_parents(ci) != 0)
     {
-      return eval_parents(ci, cli, db);
+      return eval_parents(ci, db);
     }
   return Status::no_parents;
 }
 
 
+/* Take from the worker's chimera_info_s what the output step needs, once
+   detection of the current query is over (see chimera_query_result_s). */
+static auto collect_query_result(struct chimera_info_s const & ci,
+                                 Status const status,
+                                 uint64_t const query_position,
+                                 struct chimera_query_result_s & result) -> void
+{
+  result.status = status;
+  result.seqno = static_cast<unsigned int>(ci.query_no);
+  result.query_position = query_position;
+  result.abundance = ci.query_size;
+  if (chimera_is_denovo(ci.mode))
+    {
+      /* the same bytes ci copied, in storage that outlives ci's next query */
+      result.header = ci.db->header_view(result.seqno);
+      result.sequence = ci.db->sequence_view(result.seqno);
+    }
+  else
+    {
+      result.header = ci.query_head;
+      result.sequence = ci.query();
+    }
+  result.best_h = ci.best_h;
+  result.report = ci.report;
+
+  auto & alignment = result.alignment;
+  alignment.query.clear();
+  alignment.parents.clear();
+  alignment.parent_seqnos.clear();
+  alignment.diffs.clear();
+  alignment.votes.clear();
+  alignment.model.clear();
+
+  auto const * const alignment_output =
+    (ci.mode == ChimeraMode::chimeras_denovo) ?
+    ci.parameters->opt_alnout : ci.parameters->opt_uchimealns;
+  if ((status != Status::chimeric) or (alignment_output == nullptr))
+    {
+      return;
+    }
+
+  /* the rows are high-water buffers: keep the alignment's length of each */
+  auto const alnlen = static_cast<std::size_t>(find_total_alignment_length(&ci));
+  auto const copy_row = [alnlen](std::vector<char> const & row,
+                                 std::vector<char> & destination) -> void {
+    assert(row.size() >= alnlen);
+    destination.assign(row.cbegin(),
+                       std::next(row.cbegin(), static_cast<std::ptrdiff_t>(alnlen)));
+  };
+  copy_row(ci.qaln, alignment.query);
+  auto const parent_count = static_cast<std::size_t>(ci.parents_found);
+  alignment.parents.resize(parent_count);
+  alignment.parent_seqnos.resize(parent_count);
+  for (std::size_t nth = 0; nth < parent_count; ++nth)
+    {
+      copy_row(ci.paln[nth], alignment.parents[nth]);
+      alignment.parent_seqnos[nth] = static_cast<int>(
+        ci.cand_list[static_cast<std::size_t>(ci.best_parents[nth])]);
+    }
+  copy_row(ci.diffs, alignment.diffs);
+  copy_row(ci.model, alignment.model);
+  if (ci.mode != ChimeraMode::chimeras_denovo)
+    {
+      copy_row(ci.votes, alignment.votes);
+    }
+}
+
+
+/* Write, count and index one query's result, under the output lock. Reads
+   the result and the run state only: never a worker's chimera_info_s. */
+static auto output_query_result(struct chimera_cli_state_s & state,
+                                struct chimera_query_result_s const & result,
+                                struct Database const & db) -> void
+{
+  auto const status = result.status;
+
+  /* the detection core writes nothing: its alignment and tabbed records
+     are written here, under the same lock as the rest of the query's
+     output */
+  if (status >= Status::low_score)
+    {
+      if (state.mode == ChimeraMode::chimeras_denovo)
+        {
+          print_report_long(state, result, db);
+        }
+      else
+        {
+          print_report(state, result, db);
+        }
+    }
+
+  ++state.total_count;
+  state.total_abundance += result.abundance;
+
+  /* the three FASTA outputs below annotate the same query the same way and
+     differ only in the per-status counter that supplies the ordinal */
+  auto const query_annotations = [&](int64_t const ordinal) -> OutputAnnotations {
+    OutputAnnotations annotations {static_cast<uint64_t>(result.abundance), ordinal};
+    annotations.score_name = state.parameters.opt_fasta_score ?
+      ( (state.mode == ChimeraMode::uchime_ref) ?
+        "uchime_ref" : "uchime_denovo" ) : nullptr;
+    annotations.score = result.best_h;
+    return annotations;
+  };
+
+  if (status == Status::chimeric)
+    {
+      ++state.chimera_count;
+      state.chimera_abundance += result.abundance;
+
+      if (state.parameters.opt_chimeras != nullptr)
+        {
+          fasta_print_general(state.fp_chimeras,
+                              result.sequence,
+                              result.header,
+                              query_annotations(state.chimera_count),
+                              state.parameters);
+
+        }
+    }
+
+  if (status == Status::suspicious)
+    {
+      ++state.borderline_count;
+      state.borderline_abundance += result.abundance;
+
+      if (state.parameters.opt_borderline != nullptr)
+        {
+          fasta_print_general(state.fp_borderline,
+                              result.sequence,
+                              result.header,
+                              query_annotations(state.borderline_count),
+                              state.parameters);
+
+        }
+    }
+
+  if (status < Status::suspicious)
+    {
+      ++state.nonchimera_count;
+      state.nonchimera_abundance += result.abundance;
+
+      /* output no parents, no chimeras */
+      if ((status < Status::low_score) and (state.parameters.opt_uchimeout != nullptr))
+        {
+          std::fprintf(state.fp_uchimeout, "%.4f", result.best_h);
+          fprint(state.fp_uchimeout, '\t');
+
+          header_fprint_strip(state.fp_uchimeout,
+                              result.header,
+                              attributes_to_strip(state.parameters));
+
+          if (state.parameters.opt_uchimeout5)
+            {
+              fprint(state.fp_uchimeout, "\t*\t*\t*\t*\t*\t*\t*\t0\t0\t0\t0\t0\t0\t*\tN\n");
+            }
+          else
+            {
+              fprint(state.fp_uchimeout, "\t*\t*\t*\t*\t*\t*\t*\t*\t0\t0\t0\t0\t0\t0\t*\tN\n");
+            }
+        }
+
+      if (state.parameters.opt_nonchimeras != nullptr)
+        {
+          fasta_print_general(state.fp_nonchimeras,
+                              result.sequence,
+                              result.header,
+                              query_annotations(state.nonchimera_count),
+                              state.parameters);
+        }
+    }
+
+  if (status < Status::suspicious)
+    {
+      /* uchime_denovo: add non-chimeras to db */
+      if (chimera_is_denovo(state.mode))
+        {
+          state.dbindex.add_sequence(result.seqno, state.parameters.opt_qmask, db);
+        }
+    }
+
+  if (state.mode == ChimeraMode::uchime_ref)
+    {
+      state.progress = result.query_position;
+    }
+  else
+    {
+      state.progress += db.getsequencelen(result.seqno);
+    }
+
+  state.progress_bar->update(state.progress);
+}
+
+
+namespace {
+/* Make the result's header and sequence its own: for --uchime_ref they are
+   views into the worker's buffers, which its next claim overwrites. */
+auto keep_query_text(struct chimera_query_result_s & result) -> void
+{
+  result.header_copy.assign(result.header.cbegin(), result.header.cend());
+  result.sequence_copy.assign(result.sequence.cbegin(), result.sequence.cend());
+  result.header = make_view(result.header_copy);
+  result.sequence = make_view(result.sequence_copy);
+}
+
+
+/* Write the result of the query claimed at `rank`, in claim order (see
+   ordered_output_s). Called with the output lock held. */
+auto output_in_order(struct chimera_cli_state_s & state,
+                     struct ordered_output_s & ordered,
+                     unsigned int const rank,
+                     struct chimera_query_result_s & result,
+                     struct Database const & database) -> void
+{
+  if (rank != ordered.next_rank)
+    {
+      keep_query_text(result);
+      ordered.waiting.emplace(rank, std::move(result));
+      return;
+    }
+  output_query_result(state, result, database);
+  ++ordered.next_rank;
+  auto next = ordered.waiting.find(ordered.next_rank);
+  while (next != ordered.waiting.end())
+    {
+      output_query_result(state, next->second, database);
+      ordered.waiting.erase(next);
+      ++ordered.next_rank;
+      next = ordered.waiting.find(ordered.next_rank);
+    }
+}
+
+
+/* Copy database sequence seqno into chimera_info as the query to process
+   (denovo) */
+auto load_denovo_query(struct chimera_info_s * chimera_info,
+                       struct Database const & database,
+                       unsigned int const seqno) -> void
+{
+  auto const query_record = database.record(seqno);
+  chimera_info->query_no = static_cast<int>(seqno);
+  chimera_info->query_len = static_cast<int>(query_record.sequence.size());
+  chimera_info->query_size = static_cast<int64_t>(database.getabundance(seqno));
+
+  /* if necessary expand memory for arrays based on query length */
+  realloc_arrays(chimera_info, database, query_record.header.size());
+
+  chimera_info->query_head = copy_into_scratch(query_record.header, chimera_info->query_head_v);
+  copy_into_scratch(query_record.sequence, chimera_info->query_seq);
+}
+}  // anonymous namespace
+
+
 static auto chimera_thread_core(struct chimera_cli_state_s & state,
                          struct chimera_info_s * ci,
                          std::mutex & mutex_input,
+                         struct ordered_output_s & ordered,
                          struct Database const & db) -> uint64_t
 {
   /* tophits sizes the per-part minheaps; it is maxaccepts + maxrejects from
@@ -2281,6 +2775,10 @@ static auto chimera_thread_core(struct chimera_cli_state_s & state,
   LinearMemoryAligner lma(scoring);
 
   uint64_t query_position = 0;
+
+  /* this worker's current query, handed from detection to output */
+  struct chimera_query_result_s result;
+  unsigned int claimed_rank = 0;  /* its rank in claim order */
 
   auto const has_work_to_claim = [&]() -> bool {
     /* get next sequence */
@@ -2318,16 +2816,7 @@ static auto chimera_thread_core(struct chimera_cli_state_s & state,
       {
         if (state.seqno < db.getsequencecount())
           {
-            auto const query_record = db.record(state.seqno);
-            ci->query_no = static_cast<int>(state.seqno);
-            ci->query_len = static_cast<int>(query_record.sequence.size());
-            ci->query_size = static_cast<int64_t>(db.getabundance(state.seqno));
-
-            /* if necessary expand memory for arrays based on query length */
-            realloc_arrays(ci, db, query_record.header.size());
-
-            ci->query_head = copy_into_scratch(query_record.header, ci->query_head_v);
-            copy_into_scratch(query_record.sequence, ci->query_seq);
+            load_denovo_query(ci, db, state.seqno);
           }
         else
           {
@@ -2335,127 +2824,28 @@ static auto chimera_thread_core(struct chimera_cli_state_s & state,
           }
       }
 
+    /* One more query claimed, in either mode: denovo takes its next query
+       number from state.seqno, and the --log summary counts the queries
+       with it. Claim and advance in the same critical section
+       (mutex_input), so two workers can never claim the same denovo query.
+       The output step reads the query's own number from its result. This
+       loop runs denovo detection with one worker only: the index has to
+       grow in query order, which claiming alone does not ensure, so more
+       threads go to chimera_denovo_batches instead (see chimera()). */
+    claimed_rank = state.seqno;
+    ++state.seqno;
     return true;
   };
 
   auto const process_query = [&]() -> void {
-    auto const status = chimera_process_query(ci, allhits_list, lma, &state, db);
+    auto const status = chimera_process_query(ci, allhits_list, lma, db);
+    collect_query_result(*ci, status, query_position, result);
 
     /* output results */
 
     std::lock_guard<std::mutex> const output_lock(state.mutex_output);
 
-    ++state.total_count;
-    state.total_abundance += ci->query_size;
-
-    /* the three FASTA outputs below annotate the same query the same way and
-       differ only in the per-status counter that supplies the ordinal */
-    auto const query_annotations = [&](int64_t const ordinal) -> OutputAnnotations {
-      OutputAnnotations annotations {static_cast<uint64_t>(ci->query_size), ordinal};
-      annotations.score_name = state.parameters.opt_fasta_score ?
-        ( (state.mode == ChimeraMode::uchime_ref) ?
-          "uchime_ref" : "uchime_denovo" ) : nullptr;
-      annotations.score = ci->best_h;
-      return annotations;
-    };
-
-    if (status == Status::chimeric)
-      {
-        ++state.chimera_count;
-        state.chimera_abundance += ci->query_size;
-
-        if (state.parameters.opt_chimeras != nullptr)
-          {
-            fasta_print_general(state.fp_chimeras,
-                                ci->query(),
-                                ci->query_head,
-                                query_annotations(state.chimera_count),
-                                state.parameters);
-
-          }
-      }
-
-    if (status == Status::suspicious)
-      {
-        ++state.borderline_count;
-        state.borderline_abundance += ci->query_size;
-
-        if (state.parameters.opt_borderline != nullptr)
-          {
-            fasta_print_general(state.fp_borderline,
-                                ci->query(),
-                                ci->query_head,
-                                query_annotations(state.borderline_count),
-                                state.parameters);
-
-          }
-      }
-
-    if (status < Status::suspicious)
-      {
-        ++state.nonchimera_count;
-        state.nonchimera_abundance += ci->query_size;
-
-        /* output no parents, no chimeras */
-        if ((status < Status::low_score) and (state.parameters.opt_uchimeout != nullptr))
-          {
-            std::fprintf(state.fp_uchimeout, "%.4f", ci->best_h);
-            fprint(state.fp_uchimeout, '\t');
-
-            header_fprint_strip(state.fp_uchimeout,
-                                ci->query_head,
-                                attributes_to_strip(state.parameters));
-
-            if (state.parameters.opt_uchimeout5 != 0)
-              {
-                fprint(state.fp_uchimeout, "\t*\t*\t*\t*\t*\t*\t*\t0\t0\t0\t0\t0\t0\t*\tN\n");
-              }
-            else
-              {
-                fprint(state.fp_uchimeout, "\t*\t*\t*\t*\t*\t*\t*\t*\t0\t0\t0\t0\t0\t0\t*\tN\n");
-              }
-          }
-
-        if (state.parameters.opt_nonchimeras != nullptr)
-          {
-            fasta_print_general(state.fp_nonchimeras,
-                                ci->query(),
-                                ci->query_head,
-                                query_annotations(state.nonchimera_count),
-                                state.parameters);
-          }
-      }
-
-    if (status < Status::suspicious)
-      {
-        /* uchime_denovo: add non-chimeras to db */
-        if (chimera_is_denovo(state.mode))
-          {
-            state.dbindex.add_sequence(state.seqno, state.parameters.opt_qmask, db);
-          }
-      }
-
-    if (state.mode == ChimeraMode::uchime_ref)
-      {
-        state.progress = query_position;
-      }
-    else
-      {
-        state.progress += db.getsequencelen(state.seqno);
-      }
-
-    state.progress_bar->update(state.progress);
-
-    /* state.seqno is claimed by has_work_to_claim() above under mutex_input,
-       but advanced here under mutex_output. Those are two different critical
-       sections, so this is only race-free because every denovo mode forces
-       opt_threads = 1 in chimera() below: with one worker the claim and the
-       increment cannot interleave. The uchime_ref path, the only
-       multi-threaded one, claims from the shared query handle instead and
-       never reads state.seqno in has_work_to_claim(). Parallelising a denovo
-       mode therefore means moving this increment into the claim, under
-       mutex_input, or two workers will claim the same query. */
-    ++state.seqno;
+    output_in_order(state, ordered, claimed_rank, result, db);
   };
 
   run_worker_loop(mutex_input, has_work_to_claim, process_query);
@@ -2473,15 +2863,445 @@ static auto chimera_threads_run(struct chimera_cli_state_s & state) -> void
      owned here rather than at file scope (the API path does not use it). */
   std::mutex mutex_input;
 
+  /* results are written in query order, whatever the thread count */
+  struct ordered_output_s ordered;
+
   /* run the worker pool; each worker processes queries until the input
      is exhausted. chimera_thread_core returns a value that the previous
      pthread_join already discarded, so it is ignored here too. */
   ThreadRunner threadrunner(static_cast<std::size_t>(state.detection_parameters.opt_threads),
-                            [&state, &mutex_input](uint64_t const nth_thread) -> void {
-                              chimera_thread_core(state, &state.cia[nth_thread], mutex_input, state.db);
+                            [&state, &mutex_input, &ordered](uint64_t const nth_thread) -> void {
+                              chimera_thread_core(state, &state.cia[nth_thread], mutex_input,
+                                                  ordered, state.db);
                             });
   threadrunner.run();
+  /* every claimed query was processed, so every rank up to the last was
+     written */
+  assert(ordered.waiting.empty());
 }
+
+
+namespace {
+/* Keep what the batch driver needs to check a query's result later: the
+   heap threshold and the unique k-mers of each part search. Called
+   right after chimera_process_query, before ci's searches are reused. */
+auto collect_part_searches(struct chimera_info_s const & chimera_info,
+                           struct chimera_query_result_s & result) -> void
+{
+  /* chimera_process_query searches the parts only when the query is at
+     least as long as their number */
+  auto const searched = (chimera_info.query_len >= chimera_info.parts) ?
+    static_cast<std::size_t>(chimera_info.parts) : 0U;
+  result.part_searches.resize(searched);
+  for (std::size_t nth = 0; nth < searched; ++nth)
+    {
+      auto const & search_info = chimera_info.si[nth];
+      auto & part = result.part_searches[nth];
+      part.threshold = search_info.topscores_threshold;
+      part.kmers.assign(search_info.kmersample.cbegin(), search_info.kmersample.cend());
+    }
+}
+
+
+/* No k-mer has this code: codes stay below 4^15 (--wordlength 15) */
+constexpr auto empty_kmer_slot = std::numeric_limits<unsigned int>::max();
+
+
+/* A query found not chimeric earlier in the current batch: the index the
+   batch was detected against did not hold it yet. Its unique k-mers, as
+   Dbindex::add_sequence counts them, are kept in a small open-addressing
+   hash set (linear probing, at most half full), so that counting the
+   k-mers a part search shares with it costs one probe per k-mer of the
+   part. */
+struct batch_target_s {
+  unsigned int seqno = 0;
+  unsigned int length = 0;
+  std::size_t kmer_count = 0;
+  std::vector<unsigned int> slots;  /* a power of two of them */
+
+  auto set_kmers(View<unsigned int> const kmers) -> void
+  {
+    kmer_count = kmers.size();
+    std::size_t size = minimum_slots;
+    while (size < 2 * kmer_count)
+      {
+        size *= 2;
+      }
+    slots.assign(size, empty_kmer_slot);
+    for (auto const kmer : kmers)
+      {
+        assert(kmer != empty_kmer_slot);
+        slots[find_slot(kmer)] = kmer;  /* the k-mers are distinct */
+      }
+  }
+
+  auto contains(unsigned int const kmer) const noexcept -> bool
+  {
+    return slots[find_slot(kmer)] == kmer;
+  }
+
+private:
+  static constexpr std::size_t minimum_slots = 16;
+  static constexpr unsigned int hash_multiplier = 2654435761U;  /* Knuth's */
+  static constexpr unsigned int hash_fold = 16U;  /* mix the high half into the low */
+
+  /* the slot holding kmer, or the empty slot where it would go */
+  auto find_slot(unsigned int const kmer) const noexcept -> std::size_t
+  {
+    auto const mask = slots.size() - 1;
+    auto mixed = kmer * hash_multiplier;
+    mixed ^= mixed >> hash_fold;
+    auto slot = static_cast<std::size_t>(mixed) & mask;
+    while ((slots[slot] != empty_kmer_slot) and (slots[slot] != kmer))
+      {
+        slot = (slot + 1) & mask;
+      }
+    return slot;
+  }
+};
+
+
+/* The number of the part's k-mers the target holds too, when it is at
+   least `needed`; otherwise some smaller number, as counting stops once
+   the k-mers left to probe could no longer make up the difference */
+auto count_shared_kmers(std::vector<unsigned int> const & part_kmers,
+                        struct batch_target_s const & target,
+                        std::size_t const needed) noexcept -> std::size_t
+{
+  std::size_t shared = 0;
+  auto remaining = part_kmers.size();
+  for (auto const kmer : part_kmers)
+    {
+      if (shared + remaining < needed)
+        {
+          break;
+        }
+      --remaining;
+      if (target.contains(kmer))
+        {
+          ++shared;
+        }
+    }
+  return shared;
+}
+
+
+/* Would target have entered the heap of this part search, had it been
+   indexed before the search ran? The two tests search_topscores() applies
+   (see TopscoresThreshold): its k-mer count reaches its threshold, then
+   the heap takes it. The target has a higher sequence number than every
+   sequence the search saw, which topscore_ranks_below() accounts for. */
+auto enters_part_heap(struct chimera_part_search_s const & part,
+                      struct batch_target_s const & target,
+                      unsigned int const minwordmatches) noexcept -> bool
+{
+  auto const & threshold = part.threshold;
+  if (threshold.capacity == 0)
+    {
+      return false;
+    }
+  auto needed = static_cast<std::size_t>(threshold.minmatches);
+  auto const target_kmers = target.kmer_count;
+  if ((target_kmers != 0) and (target_kmers < minwordmatches))
+    {
+      /* a low-k-mer target: offered at its own, lower threshold */
+      needed = std::min(needed, target_kmers);
+    }
+  auto const heap_full = (threshold.filled >= threshold.capacity);
+  if (heap_full)
+    {
+      /* fewer k-mer hits than the weakest element never displace it */
+      needed = std::max(needed, static_cast<std::size_t>(threshold.weakest.count));
+    }
+  /* the k-mer counters saturate at INT16_MAX (accumulate_slice_counts), so
+     no count ever reaches more */
+  constexpr auto counter_ceiling = static_cast<std::size_t>(kmer_count_ceiling);
+  if (needed > counter_ceiling)
+    {
+      return false;
+    }
+  auto const shared = std::min(count_shared_kmers(part.kmers, target, needed),
+                               counter_ceiling);
+  if (shared < needed)
+    {
+      return false;
+    }
+  if (not heap_full)
+    {
+      return true;
+    }
+  elem_t const candidate {static_cast<unsigned int>(shared), target.seqno, target.length};
+  return topscore_ranks_below(threshold.weakest, candidate);
+}
+
+
+/* True when one of the targets would have changed one of the query's part
+   searches, and so possibly its result. Nothing after search_topscores()
+   depends on the index, so a query whose part heaps no target enters has
+   exactly the result it would have had with the targets indexed. */
+auto result_is_stale(struct chimera_query_result_s const & result,
+                     std::vector<struct batch_target_s> const & targets,
+                     unsigned int const minwordmatches) noexcept -> bool
+{
+  return std::any_of(result.part_searches.cbegin(), result.part_searches.cend(),
+                     [&](struct chimera_part_search_s const & part) -> bool {
+                       return std::any_of(targets.cbegin(), targets.cend(),
+                                          [&](struct batch_target_s const & target) -> bool {
+                                            return enters_part_heap(part, target, minwordmatches);
+                                          });
+                     });
+}
+
+
+#ifndef NDEBUG
+/* exact equality, bit for bit (as -Wfloat-equal asks, a plain == on doubles
+   would be flagged even where exactness is the point) */
+auto same_bits(double const lhs, double const rhs) noexcept -> bool
+{
+  return std::memcmp(&lhs, &rhs, sizeof lhs) == 0;
+}
+
+
+auto same_threshold(struct TopscoresThreshold const & lhs,
+                    struct TopscoresThreshold const & rhs) noexcept -> bool
+{
+  return (lhs.minmatches == rhs.minmatches) and (lhs.filled == rhs.filled) and
+    (lhs.capacity == rhs.capacity) and (lhs.weakest.count == rhs.weakest.count) and
+    (lhs.weakest.seqno == rhs.weakest.seqno) and (lhs.weakest.length == rhs.weakest.length);
+}
+
+
+auto same_report(struct chimera_report_s const & lhs,
+                 struct chimera_report_s const & rhs) noexcept -> bool
+{
+  return (lhs.parent_a == rhs.parent_a) and (lhs.parent_b == rhs.parent_b) and
+    (lhs.parent_c == rhs.parent_c) and (lhs.parents_swapped == rhs.parents_swapped) and
+    same_bits(lhs.id_query_model, rhs.id_query_model) and same_bits(lhs.id_query_a, rhs.id_query_a) and
+    same_bits(lhs.id_query_b, rhs.id_query_b) and same_bits(lhs.id_query_c, rhs.id_query_c) and
+    same_bits(lhs.id_a_b, rhs.id_a_b) and same_bits(lhs.id_query_top, rhs.id_query_top) and
+    same_bits(lhs.divergence, rhs.divergence) and
+    same_bits(lhs.divergence_percent, rhs.divergence_percent) and
+    (lhs.left_yes == rhs.left_yes) and (lhs.left_no == rhs.left_no) and
+    (lhs.left_abstain == rhs.left_abstain) and (lhs.right_yes == rhs.right_yes) and
+    (lhs.right_no == rhs.right_no) and (lhs.right_abstain == rhs.right_abstain);
+}
+
+
+/* The batch driver's contract, checked in assert builds: a speculative
+   result that result_is_stale() lets through is exactly the result of
+   detecting the query again, against the index that now holds every
+   earlier query. Its part searches must also have left the same heaps,
+   which is what result_is_stale() claims. Doubles as the test that nothing
+   after search_topscores() reads the index (see TopscoresThreshold). The
+   floating-point fields compare exactly: both results come from the same
+   code on the same inputs. */
+auto same_detection(struct chimera_query_result_s const & speculative,
+                    struct chimera_query_result_s const & fresh) noexcept -> bool
+{
+  auto const & lhs = speculative.part_searches;
+  auto const & rhs = fresh.part_searches;
+  /* below low_score, the report holds whatever the worker's previous query
+     left in it, and nothing reads it (see output_query_result) */
+  auto const report_is_read = (speculative.status >= Status::low_score);
+  return (speculative.status == fresh.status) and same_bits(speculative.best_h, fresh.best_h) and
+    ((not report_is_read) or same_report(speculative.report, fresh.report)) and
+    (lhs.size() == rhs.size()) and
+    std::equal(lhs.cbegin(), lhs.cend(), rhs.cbegin(),
+               [](struct chimera_part_search_s const & left,
+                  struct chimera_part_search_s const & right) -> bool {
+                 return same_threshold(left.threshold, right.threshold);
+               });
+}
+#endif
+
+
+/* What one thread needs to run the detection core, as chimera_thread_core
+   keeps it: its chimera_info_s, the hit buffer and the linear memory
+   aligner */
+struct denovo_worker_s {
+  struct chimera_info_s ci;
+  std::vector<struct hit> allhits_list = std::vector<struct hit>(maxcandidates);
+  std::unique_ptr<LinearMemoryAligner> lma;
+  Uniquer target_kmers;  /* for the query's own k-mers, as the index counts them */
+  double busy = 0.0;  /* seconds spent detecting in the current round */
+};
+
+
+/* RoundGate (utils/round_gate.hpp) drives the rounds of
+   chimera_denovo_batches: the main thread opens a round, the workers and the
+   main thread detect its queries, and the main thread waits until every
+   worker is done before it commits them. */
+
+
+
+/* Denovo detection with more than one thread, as batch speculation with
+   in-order validation. Each batch of queries is detected in parallel
+   against the index as it stood before the batch. The main thread then
+   commits the batch in query order: a query that a sequence found not
+   chimeric earlier in the same batch would have reached is detected again,
+   serially, against the index that now holds that sequence; then the query
+   is written, counted and, if not chimeric, indexed, exactly as by the
+   single-threaded loop. Every query is thus either shown to be unaffected
+   by the queries it was detected without, or detected with them, and the
+   output is identical to --threads 1, in the same order. */
+auto chimera_denovo_batches(struct chimera_cli_state_s & state) -> void
+{
+  auto const & database = state.db;
+  auto const thread_count = static_cast<std::size_t>(state.detection_parameters.opt_threads);
+  assert(thread_count > 1);
+  BatchSizer sizer(thread_count);
+  int const tophits = static_cast<int>(state.detection_parameters.opt_maxaccepts +
+                                       state.detection_parameters.opt_maxrejects);
+  struct Scoring const scoring = scoring_from_options(state.parameters);
+  auto const wordlength = static_cast<int>(state.dbindex.wordlength);
+  auto const seqmask = state.parameters.opt_qmask;
+
+  /* one per thread: thread_count - 1 worker threads, and the main thread,
+     which detects queries with them and then commits them */
+  std::vector<struct denovo_worker_s> workers(thread_count);
+  for (auto & worker : workers)
+    {
+      chimera_thread_init(&worker.ci, tophits, state.detection_parameters,
+                          state.dbindex, database, state.mode);
+      worker.lma = make_unique<LinearMemoryAligner>(scoring);
+    }
+  auto & committer = workers.back();
+
+  std::vector<struct chimera_query_result_s> results(sizer.largest());
+  /* each query's k-mers, as a target for the rest of its batch should it
+     turn out not chimeric: they do not depend on its detection, so they
+     are counted by whoever detects it first */
+  std::vector<struct batch_target_s> prepared(sizer.largest());
+  std::vector<struct batch_target_s> batch_targets;
+
+  /* the batch being detected, set by the main thread between two rounds */
+  unsigned int batch_start = 0;
+  unsigned int batch_end = 0;
+  std::atomic<unsigned int> next_query {0};
+
+  auto const detect = [&database](struct denovo_worker_s & worker,
+                                  unsigned int const seqno,
+                                  struct chimera_query_result_s & result) -> void {
+    load_denovo_query(&worker.ci, database, seqno);
+    auto const status = chimera_process_query(&worker.ci, worker.allhits_list,
+                                              *worker.lma, database);
+    collect_query_result(worker.ci, status, 0, result);
+  };
+
+  /* claim and detect queries of the current batch until none is left */
+  auto const detect_batch = [&](struct denovo_worker_s & worker) -> void {
+    while (true)
+      {
+        auto const seqno = next_query.fetch_add(1);
+        if (seqno >= batch_end)
+          {
+            return;
+          }
+        auto const nth = seqno - batch_start;
+        auto const started = std::chrono::steady_clock::now();
+        detect(worker, seqno, results[nth]);
+        collect_part_searches(worker.ci, results[nth]);
+        auto & target = prepared[nth];
+        target.seqno = seqno;
+        target.length = static_cast<unsigned int>(database.getsequencelen(seqno));
+        target.set_kmers(worker.target_kmers.count(wordlength,
+                                                   database.sequence_view(seqno),
+                                                   seqmask));
+        worker.busy += std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                                     started).count();
+      }
+  };
+
+  RoundGate gate(thread_count - 1);
+  std::vector<std::thread> threads;
+  threads.reserve(thread_count - 1);
+  for (std::size_t nth = 0; nth + 1 < thread_count; ++nth)
+    {
+      threads.emplace_back([&gate, &detect_batch, &workers, nth]() -> void {
+        unsigned long seen = 0;
+        while (gate.wait_open(seen))
+          {
+            detect_batch(workers[nth]);
+            gate.finish();
+          }
+      });
+    }
+
+  auto const query_count = static_cast<unsigned int>(database.getsequencecount());
+  auto const minwordmatches = state.dbindex.minwordmatches;
+  for (batch_start = 0; batch_start < query_count; batch_start = batch_end)
+    {
+      batch_end = batch_start + std::min(sizer.size(), query_count - batch_start);
+      auto const round_started = std::chrono::steady_clock::now();
+      next_query.store(batch_start);
+      gate.open_round();
+      detect_batch(committer);
+      gate.wait_round();
+      auto const round_wall = std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                                            round_started).count();
+      /* the workers' clocks are read after wait_round(), so they are final */
+      auto busy = 0.0;
+      for (auto & worker : workers)
+        {
+          busy += worker.busy;
+          worker.busy = 0.0;
+        }
+      auto serial_wall = 0.0;  /* checks and recomputations */
+
+      batch_targets.clear();
+      for (auto seqno = batch_start; seqno < batch_end; ++seqno)
+        {
+          auto const nth = seqno - batch_start;
+          auto & result = results[nth];
+          auto const check_started = std::chrono::steady_clock::now();
+          auto const recomputed = result_is_stale(result, batch_targets, minwordmatches);
+          if (recomputed)
+            {
+              detect(committer, seqno, result);
+            }
+          serial_wall += std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                                       check_started).count();
+#ifndef NDEBUG
+          /* outside serial_wall, so that the batch sizes match a release
+             build's */
+          if (not recomputed)
+            {
+              struct chimera_query_result_s fresh;
+              detect(committer, seqno, fresh);
+              collect_part_searches(committer.ci, fresh);
+              assert(same_detection(result, fresh));
+            }
+#endif
+
+          {
+            std::lock_guard<std::mutex> const output_lock(state.mutex_output);
+            output_query_result(state, result, database);
+          }
+          ++state.seqno;  /* the --log summary counts the queries with it */
+
+          if (result.status >= Status::suspicious)
+            {
+              continue;
+            }
+          /* output_query_result indexed it: the rest of the batch was
+             detected without it */
+          batch_targets.emplace_back(std::move(prepared[nth]));
+        }
+
+      sizer.record(batch_times_s{round_wall, busy, serial_wall});
+    }
+
+  gate.close();
+  for (auto & thread : threads)
+    {
+      thread.join();
+    }
+  for (auto & worker : workers)
+    {
+      chimera_thread_exit(&worker.ci);
+    }
+}
+}  // anonymous namespace
 
 
 /* Defined below (next to the library detection entry that also uses it). */
@@ -2492,8 +3312,8 @@ static auto chimera_detection_parameters(struct Parameters const & parameters,
 auto chimera(ChimeraMode const mode, struct Parameters const & parameters) -> void
 {
   /* Per-invocation CLI state, owned here and threaded through the worker pool
-     (E4). It also holds the detection-core output handles/mutex, injected into
-     eval_parents/eval_parents_long via chimera_process_query (E6). */
+     (E4). It also holds the report output handles/mutex, used by the report
+     writers that process_query calls after detection (E6). */
   struct chimera_cli_state_s state(parameters, mode);
 
   OutputFileHandle chimeras_handle = open_optional_output_file(parameters.opt_chimeras, OutputOption{"--chimeras"});
@@ -2532,11 +3352,11 @@ auto chimera(ChimeraMode const mode, struct Parameters const & parameters) -> vo
     }
 
   /* CLI-only: denovo detection is order-dependent (each query is compared
-     against previously processed sequences), so run its pool single-threaded. */
-  if (chimera_is_denovo(mode))
-    {
-      state.detection_parameters.opt_threads = 1;
-    }
+     against previously processed sequences). With more than one thread it
+     runs in batches that reproduce the single-threaded result
+     (chimera_denovo_batches), which keep their own per-thread state. */
+  auto const runs_in_batches =
+    chimera_is_denovo(mode) and (state.detection_parameters.opt_threads > 1);
 
   uint64_t progress_total = 0;
   state.chimera_count = 0;
@@ -2545,7 +3365,10 @@ auto chimera(ChimeraMode const mode, struct Parameters const & parameters) -> vo
   state.seqno = 0;
 
   /* prepare per-thread chimera detection state */
-  state.cia.resize(static_cast<size_t>(state.detection_parameters.opt_threads));
+  if (not runs_in_batches)
+    {
+      state.cia.resize(static_cast<size_t>(state.detection_parameters.opt_threads));
+    }
 
   /* prepare queries / database */
   if (mode == ChimeraMode::uchime_ref)
@@ -2566,7 +3389,7 @@ auto chimera(ChimeraMode const mode, struct Parameters const & parameters) -> vo
           state.dbindex.add_all_sequences(parameters.opt_dbmask, state.db, parameters);
         }
 
-      state.query_fasta_h = fasta_open(parameters.input_filename, parameters);
+      state.query_fasta_h = fastx_open(parameters.input_filename, parameters);
       progress_total = state.query_fasta_h->get_size();
 
       /* The query file is parsed inside the worker threads
@@ -2629,7 +3452,14 @@ auto chimera(ChimeraMode const mode, struct Parameters const & parameters) -> vo
   {
     Progress progress_bar("Detecting chimeras", progress_total, parameters);
     state.progress_bar = &progress_bar;
-    chimera_threads_run(state);
+    if (runs_in_batches)
+      {
+        chimera_denovo_batches(state);
+      }
+    else
+      {
+        chimera_threads_run(state);
+      }
   }
 
   /* all workers joined; report a deferred query parse error (CC3, uchime_ref
@@ -2847,11 +3677,61 @@ static auto chimera_detection_parameters(struct Parameters const & parameters,
      the library entry point states uchime_ref explicitly. */
   if (chimera_is_denovo(mode))
     {
-      detection.opt_self = 1;
-      detection.opt_selfid = 1;
-      detection.opt_maxsizeratio = 1.0 / parameters.opt_abskew;
+      detection.opt_self = true;
+      detection.opt_selfid = true;
+      /* a library caller may leave opt_abskew unset (0.0): use the default
+         of the matching command, as the command line does (cli.cc rejects
+         values below abskew_minimum, so this never fires there) */
+      auto const abskew = (parameters.opt_abskew < abskew_minimum) ?
+        default_abskew(mode) : parameters.opt_abskew;
+      assert(abskew >= abskew_minimum);
+      detection.opt_maxsizeratio = 1.0 / abskew;
     }
   return detection;
+}
+
+
+auto chimera_validate_parameters(struct Parameters const & parameters,
+                                 ChimeraMode const mode) -> void
+{
+  /* lower bounds, all exclusive: --xn weights the 'no' votes and must
+     outweigh a 'yes' vote; --dn is the pseudo-count added to the 'no' votes
+     in the denominator of the h-score, which 0 would let reach 0 */
+  static constexpr auto xn_lower_bound = 1.0;
+  static constexpr auto dn_lower_bound = 0.0;
+  static constexpr auto mindiffs_lower_bound = 0;
+  static constexpr auto mindiv_lower_bound = 0.0;
+  static constexpr auto minh_lower_bound = 0.0;
+
+  if (parameters.opt_xn <= xn_lower_bound)
+    {
+      fatal("Argument to --xn must be > 1");
+    }
+
+  if (parameters.opt_dn <= dn_lower_bound)
+    {
+      fatal("Argument to --dn must be > 0");
+    }
+
+  if ((mode == ChimeraMode::uchime2_denovo) or (mode == ChimeraMode::uchime3_denovo))
+    {
+      return;
+    }
+
+  if (parameters.opt_mindiffs <= mindiffs_lower_bound)
+    {
+      fatal("Argument to --mindiffs must be > 0");
+    }
+
+  if (parameters.opt_mindiv <= mindiv_lower_bound)
+    {
+      fatal("Argument to --mindiv must be > 0");
+    }
+
+  if (parameters.opt_minh <= minh_lower_bound)
+    {
+      fatal("Argument to --minh must be > 0");
+    }
 }
 
 
@@ -2885,6 +3765,10 @@ auto chimera_detect_thread_init(struct chimera_info_s * ci, struct Parameters co
      it through ci->parameters (E1). tophits sizes the per-part minheaps; it is
      derived from those options here rather than read from a shared file-static
      (E4). */
+  /* the command line checked these values already (cli.cc); a library
+     caller reaches detection only through here, chimera_detect_init() and
+     chimera_detect_batch() included */
+  chimera_validate_parameters(parameters, mode);
   ci->detection_parameters = chimera_detection_parameters(parameters, mode);
   int const tophits = static_cast<int>(ci->detection_parameters.opt_maxaccepts +
                                        ci->detection_parameters.opt_maxrejects);
@@ -2956,11 +3840,11 @@ auto chimera_detect_single(struct chimera_info_s * ci,
   *result = {};
   ci->result_out = result;
 
-  /* Use the SAME processing code as the CLI path, but with no CLI output sink
-     (cli == nullptr): the detection core populates ci->result_out instead of
-     writing files, and takes no output lock. */
+  /* Use the SAME processing code as the CLI path: the detection core
+     populates ci->result_out, writes no files and takes no output lock (the
+     CLI writes its reports afterwards, from process_query). */
   auto const status = chimera_process_query(ci, ci->api_allhits_list,
-                                            *ci->api_lma_ptr, nullptr, *ci->db);
+                                            *ci->api_lma_ptr, *ci->db);
 
   if (status == Status::no_parents)
     {
@@ -3016,14 +3900,80 @@ struct chimera_info_thread_deleter {
   }
 };
 
-struct chimera_batch_context_s {
-  View<struct query_record_s> queries;
-  Span<struct chimera_result_s> results;
+namespace {
+
+/* What the per-thread chimera state of chimera_detect_batch is built for: a
+   call with other inputs builds it anew. */
+struct chimera_batch_key_s {
+  struct Parameters const * parameters;
+  struct Dbindex const * dbindex;
+  struct Database const * db;
+  ChimeraMode mode;
+  int threads;
+};
+
+
+auto operator==(chimera_batch_key_s const & lhs, chimera_batch_key_s const & rhs) noexcept -> bool
+{
+  return lhs.parameters == rhs.parameters and lhs.dbindex == rhs.dbindex and
+    lhs.db == rhs.db and lhs.mode == rhs.mode and lhs.threads == rhs.threads;
+}
+
+
+/* The per-thread chimera state of chimera_detect_batch, kept by the session
+   from one call to the next (see core/batch_session.hpp). */
+struct chimera_batch_state_s final : batch_state_s {
+  /* not noexcept: chimera_detect_thread_init allocates */
+  explicit chimera_batch_state_s(chimera_batch_key_s const & inputs) : key(inputs)
+  {
+    /* Session-level init (no longer mutates globals; the per-thread detection
+       configuration is built in chimera_detect_thread_init) */
+    chimera_session_init(*inputs.parameters);
+
+    ci_array.reserve(static_cast<size_t>(inputs.threads));
+
+    for (int t = 0; t < inputs.threads; t++)
+      {
+        /* own the handle before initialising it, so a fatal() in
+           chimera_detect_thread_init frees this element and all prior ones. */
+        ci_array.emplace_back(chimera_info_alloc());
+        chimera_detect_thread_init(ci_array.back().get(), *inputs.parameters,
+                                   *inputs.dbindex, *inputs.db, inputs.mode);
+      }
+  }
+
+  ~chimera_batch_state_s() override
+  {
+    /* Cleanup per-thread state: clearing the vector runs the deleter
+       (chimera_detect_thread_cleanup + chimera_info_free) on each element. */
+    ci_array.clear();
+
+    /* Session-level cleanup */
+    chimera_session_cleanup();
+  }
+
+  chimera_batch_state_s(chimera_batch_state_s const &) = delete;
+  chimera_batch_state_s(chimera_batch_state_s &&) = delete;
+  auto operator=(chimera_batch_state_s const &) -> chimera_batch_state_s & = delete;
+  auto operator=(chimera_batch_state_s &&) -> chimera_batch_state_s & = delete;
+
+  chimera_batch_key_s const key;
 
   /* per-thread chimera state arrays (sized to opt_threads). Owned unique_ptrs so
      a fatal() during per-thread init unwinds them, freeing every element built
      so far and the array itself. */
   std::vector<std::unique_ptr<struct chimera_info_s, chimera_info_thread_deleter>> ci_array;
+};
+
+}  // anonymous namespace
+
+
+struct chimera_batch_context_s {
+  View<struct query_record_s> queries;
+  Span<struct chimera_result_s> results;
+
+  /* the per-thread chimera state, the session's or this call's */
+  chimera_batch_state_s * state = nullptr;
 
   /* work-stealing counter */
   std::mutex mutex;
@@ -3034,7 +3984,7 @@ struct chimera_batch_context_s {
 static auto chimera_batch_worker_fn(struct chimera_batch_context_s & ctx,
                                     uint64_t const tid) -> void
 {
-  struct chimera_info_s * ci = ctx.ci_array[tid].get();
+  struct chimera_info_s * ci = ctx.state->ci_array[tid].get();
 
   int qi {0};
 
@@ -3067,40 +4017,30 @@ auto chimera_detect_batch(struct Parameters const & parameters,
 
   int const nthreads = std::max(1, static_cast<int>(parameters.opt_threads));
 
-  /* Session-level init (no longer mutates globals; the per-thread detection
-     configuration is built in chimera_detect_thread_init) */
-  chimera_session_init(parameters);
+  /* Allocate per-thread chimera state, or reuse the session's if it was built
+     for the same inputs. Outside a session it lives for this call only. */
+  chimera_batch_key_s const key {&parameters, &dbindex, &db, mode, nthreads};
+  std::unique_ptr<batch_state_s> call_state;
+  auto * const session = current_batch_session();
+  auto & slot = (session != nullptr) ? session->chimera : call_state;
+  auto * state = dynamic_cast<chimera_batch_state_s *>(slot.get());
+  if (state == nullptr or not (state->key == key))
+    {
+      slot.reset();  // free the stale state before allocating its successor
+      auto fresh = make_unique<chimera_batch_state_s>(key);
+      state = fresh.get();
+      slot = std::move(fresh);
+    }
 
-  /* Allocate per-thread chimera state */
   struct chimera_batch_context_s ctx;
   ctx.queries = queries;
   ctx.results = results;
+  ctx.state = state;
   ctx.next_query = 0;
 
-  ctx.ci_array.reserve(static_cast<size_t>(nthreads));
-
-  for (int t = 0; t < nthreads; t++)
-    {
-      /* own the handle before initialising it, so a fatal() in
-         chimera_detect_thread_init frees this element and all prior ones. */
-      ctx.ci_array.emplace_back(chimera_info_alloc());
-      chimera_detect_thread_init(ctx.ci_array.back().get(), parameters, dbindex, db,
-                                 mode);
-    }
-
   /* run all queries through the worker pool (work-stealing on next_query) */
-  {
-    ThreadRunner threadrunner(static_cast<std::size_t>(nthreads),
-                              [&ctx](uint64_t const tid) -> void {
-                                chimera_batch_worker_fn(ctx, tid);
-                              });
-    threadrunner.run();
-  }
-
-  /* Cleanup per-thread state: clearing the vector runs the deleter
-     (chimera_detect_thread_cleanup + chimera_info_free) on each element. */
-  ctx.ci_array.clear();
-
-  /* Session-level cleanup */
-  chimera_session_cleanup();
+  run_batch_round(static_cast<std::size_t>(nthreads),
+                  [&ctx](std::size_t const tid) -> void {
+                    chimera_batch_worker_fn(ctx, tid);
+                  });
 }

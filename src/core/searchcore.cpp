@@ -61,6 +61,7 @@
 #include "utils/view.hpp"
 #include "core/mask.hpp"
 #include "vsearch.hpp"
+#include "core/identity_definition.hpp"  // IdentityDefinition
 #include "arch/increment_counters.hpp"  // increment_counters_from_bitmap*
 #include "core/align_simd.hpp"
 #include "core/db.hpp"  // Database
@@ -309,7 +310,7 @@ auto accumulate_slice_counts(struct searchinfo_s const & searchinfo,
           auto const bits = View<unsigned char>{std::next(bitmap, first_byte),
                                                 slice_bitmap_bytes};
 #ifdef __x86_64__
-          if (parameters.runtime.ssse3_present != 0)
+          if (parameters.runtime.ssse3_present)
             {
               increment_counters_from_bitmap_ssse3(slice, bits);
             }
@@ -341,8 +342,10 @@ auto accumulate_slice_counts(struct searchinfo_s const & searchinfo,
              agree and neither can wrap a high-overlap target's count back
              to ~0 and silently drop it from the candidate set (the cap is
              far above any realistic minwordmatches). */
+          static_assert(kmer_count_ceiling == INT16_MAX,
+                        "the SIMD bitmap path saturates at the signed 16-bit maximum");
           count_t & counter = slice[*entry - first_index];
-          if (counter < INT16_MAX) { ++counter; }
+          if (counter < kmer_count_ceiling) { ++counter; }
         }
     }
 }
@@ -440,6 +443,37 @@ auto offer_counted_sequences(struct searchinfo_s & searchinfo,
       offer(i);
     }
 }
+
+
+/* The k-mer hits search_topscores() asks of a target before offering it to
+   the heap: --minwordmatches, capped by the query's own sample (a target
+   holding fewer k-mers than that has its own, lower threshold) */
+auto topscores_minmatches(struct searchinfo_s const & searchinfo) noexcept -> unsigned int
+{
+  /* 32-bit on purpose: the counters compared against it below are count_t
+     (unsigned short), and widening the bound to std::size_t costs ~1
+     instruction per indexed sequence in the loop that follows -- measurably,
+     +8% on search_topscores. The sample is one kmer per query base, so it
+     cannot overflow an unsigned int. */
+  assert(searchinfo.kmersample.size() <= std::numeric_limits<unsigned int>::max());
+  return std::min(static_cast<unsigned int>(searchinfo.parameters->opt_minwordmatches),
+                  static_cast<unsigned int>(searchinfo.kmersample.size()));
+}
+
+
+/* Record what a target indexed later would have needed to enter the heap
+   search_topscores() just filled (see TopscoresThreshold), before
+   search_onequery() starts popping it. Kept out of search_topscores(): four
+   stores at the end of that function changed how GCC compiles its counting
+   loop, at about 650 instructions per call on --usearch_global. */
+auto record_topscores_threshold(struct searchinfo_s & searchinfo) noexcept -> void
+{
+  auto & threshold = searchinfo.topscores_threshold;
+  threshold.minmatches = topscores_minmatches(searchinfo);
+  threshold.filled = searchinfo.m.size();
+  threshold.capacity = searchinfo.m.capacity();
+  threshold.weakest = searchinfo.m.is_empty() ? elem_t{0, 0, 0} : searchinfo.m.weakest();
+}
 }  // anonymous namespace
 
 
@@ -481,14 +515,7 @@ auto search_topscores(struct searchinfo_s * searchinfo) -> void
 
   searchinfo->m.clear();
 
-  /* 32-bit on purpose: the counters compared against it below are count_t
-     (unsigned short), and widening the bound to std::size_t costs ~1
-     instruction per indexed sequence in the loop that follows -- measurably,
-     +8% on search_topscores. The sample is one kmer per query base, so it
-     cannot overflow an unsigned int. */
-  assert(searchinfo->kmersample.size() <= std::numeric_limits<unsigned int>::max());
-  auto const minmatches = std::min(static_cast<unsigned int>(parameters.opt_minwordmatches),
-                                   static_cast<unsigned int>(searchinfo->kmersample.size()));
+  auto const minmatches = topscores_minmatches(*searchinfo);
 
   /* The low-k-mer targets are read alongside the slice that holds them, so
      the cursor walks the list once over the whole scan: Dbindex::add_sequence
@@ -570,6 +597,23 @@ auto search_topscores(struct searchinfo_s * searchinfo) -> void
     }
 
   searchinfo->m.sort();
+}
+
+
+auto score_based_identity(struct hit const & hit,
+                          struct Parameters const & parameters) noexcept -> double
+{
+  auto const mismatch_cost = parameters.opt_match - parameters.opt_mismatch;
+  if ((mismatch_cost <= 0) or (hit.shortest <= 0))
+    {
+      return 0.0;  // no meaningful value; --iddef 5 rejects such scoring
+    }
+  auto const shortest = static_cast<double>(hit.shortest);
+  auto const best_score = static_cast<double>(parameters.opt_match) * shortest;
+  auto const deficit = best_score - static_cast<double>(hit.nwscore);
+  auto const identity =
+    100.0 * (1.0 - (deficit / (static_cast<double>(mismatch_cost) * shortest)));
+  return std::min(100.0, std::max(0.0, identity));
 }
 
 
@@ -676,23 +720,28 @@ auto align_trim(struct hit & hit, struct Parameters const & parameters) -> void
   /* BLAST */
   hit.id4 = hit.nwalignmentlength > 0 ?
     100.0 * hit.matches / hit.nwalignmentlength : 0.0;
+  /* score-based */
+  hit.id5 = score_based_identity(hit, parameters);
 
   switch (parameters.opt_iddef)
     {
-    case 0:
+    case IdentityDefinition::cd_hit:
       hit.id = hit.id0;
       break;
-    case 1:
+    case IdentityDefinition::edit_distance:
       hit.id = hit.id1;
       break;
-    case 2:
+    case IdentityDefinition::edit_distance_no_terminal_gaps:
       hit.id = hit.id2;
       break;
-    case 3:
+    case IdentityDefinition::marine_biological_lab:
       hit.id = hit.id3;
       break;
-    case 4:
+    case IdentityDefinition::blast:
       hit.id = hit.id4;
+      break;
+    case IdentityDefinition::score_based:
+      hit.id = hit.id5;
       break;
     default:
       break;
@@ -842,10 +891,10 @@ auto search_acceptable_unaligned(struct searchinfo_s const & searchinfo,
                    dseq.last(static_cast<std::size_t>(parameters.opt_idsuffix))) == 0))
           and
           /* self */
-          ((parameters.opt_self == 0) or (searchinfo.query_head != dlabel))
+          ((not parameters.opt_self) or (searchinfo.query_head != dlabel))
           and
           /* selfid */
-          ((parameters.opt_selfid == 0) or
+          ((not parameters.opt_selfid) or
            (selfid_qseqlen != dseqlen) or
            (seqcmp(selfid_qseq, dseq.first(static_cast<std::size_t>(selfid_qseqlen))) != 0))
           );
@@ -923,10 +972,10 @@ auto search_acceptable_aligned(struct searchinfo_s const & searchinfo,
       /* mincols */
       (hit.internal_alignmentlength >= parameters.opt_mincols) and
       /* leftjust */
-      ((parameters.opt_leftjust == 0) or (hit.trim_q_left +
+      ((not parameters.opt_leftjust) or (hit.trim_q_left +
                            hit.trim_t_left == 0)) and
       /* rightjust */
-      ((parameters.opt_rightjust == 0) or (hit.trim_q_right +
+      ((not parameters.opt_rightjust) or (hit.trim_q_right +
                             hit.trim_t_right == 0)) and
       /* query_cov */
       (hit.matches + hit.mismatches >= parameters.opt_query_cov * static_cast<int>(searchinfo.qsequence.size())) and
@@ -1092,7 +1141,7 @@ auto align_delayed(struct searchinfo_s * searchinfo) -> void
               hit.shortest = std::min(static_cast<int>(searchinfo->qsequence.size()), static_cast<int>(dseqlen));
               hit.longest = std::max(static_cast<int>(searchinfo->qsequence.size()), static_cast<int>(dseqlen));
               hit.nwalignment = std::move(nwcigar);  // owned cigar (empty means no alignment)
-              hit.nwscore = static_cast<int>(nwscore);
+              hit.nwscore = nwscore;
               hit.nwdiff = static_cast<int>(nwalignmentlength - nwmatches);
               hit.nwgaps = static_cast<int>(nwgaps);
               hit.nwindels = static_cast<int>(nwalignmentlength - nwmatches - nwmismatches);
@@ -1122,6 +1171,101 @@ auto align_delayed(struct searchinfo_s * searchinfo) -> void
 
   searchinfo->finalized = searchinfo->hit_count;
 }
+
+
+/* The two numbers describing a candidate before it is aligned: which database
+   sequence it is, and how many of the query's k-mers it shares. They travel
+   together and are both plain unsigned ints, so they are named in a struct
+   rather than passed as two adjacent swappable arguments -- the shape
+   KmerEvidence and CounterSlice use above, and what clang-tidy's
+   bugprone-easily-swappable-parameters asks for. No default member
+   initializers: they would make this a non-aggregate before C++14, and the
+   call sites brace-initialize it. */
+struct Candidate
+{
+  unsigned int seqno;
+  unsigned int shared_kmers;
+};
+
+
+/* Append one candidate to the hit buffer and run the accept/reject criteria
+   that do not need an alignment. Returns whether it survived them, which is
+   what the caller counts towards the next alignment batch -- a rejected
+   candidate still occupies a hit, so that align_delayed's pass over the
+   batch sees it and tallies it.
+
+   Shared by the two drivers below. They differ only in where the candidate
+   comes from (the ranked heap, or the database in order) and therefore in
+   what shared_kmers holds: the number the pre-filter counted, or zero,
+   because an exhaustive search counts none. Nothing downstream reads the
+   field -- no userfield exposes it -- so zero is a value, not a placeholder
+   for one that got lost. */
+auto begin_candidate(struct searchinfo_s * const searchinfo,
+                     Candidate const candidate) -> bool
+{
+  auto const target = candidate.seqno;
+  /* the whole buffer, not make_hits_span()'s live prefix: this appends at
+     the fill position, one past the last hit of the query so far */
+  struct hit * const hit = &make_span(searchinfo->hits_v)[static_cast<std::size_t>(searchinfo->hit_count)];
+
+  hit->target = static_cast<int>(target);
+  hit->count = candidate.shared_kmers;
+  hit->strand = searchinfo->strand;
+  hit->rejected = false;
+  hit->accepted = false;
+  hit->aligned = false;
+  hit->weak = false;
+  hit->nwalignment.clear();
+
+  /* Test some accept/reject criteria before alignment */
+  bool const survives = search_acceptable_unaligned(*searchinfo, static_cast<int>(target));
+  if (not survives)
+    {
+      hit->rejected = true;
+    }
+
+  searchinfo->hit_count++;
+  return survives;
+}
+
+
+/* Drop the finalized hits that will not be reported, keeping the rest in
+   place. search_joinhits keeps exactly the accepted and the weak ones, and
+   then sorts what it kept, so removing the others here changes no output --
+   and it is what bounds the hit buffer of an exhaustive search, which would
+   otherwise grow one entry per database sequence.
+
+   Only ever called with every hit finalized (right after align_delayed), so
+   the survivors are settled and `finalized` follows the new fill level. */
+auto compact_hits(struct searchinfo_s * const searchinfo) -> void
+{
+  assert(searchinfo->finalized == searchinfo->hit_count);
+  auto const hits = make_hits_span(searchinfo);
+  auto const kept_end = std::remove_if(hits.begin(), hits.end(),
+                                       [](struct hit const & hit) -> bool {
+                                         return not (hit.accepted or hit.weak);
+                                       });
+  searchinfo->hit_count = static_cast<int>(std::distance(hits.begin(), kept_end));
+  searchinfo->finalized = searchinfo->hit_count;
+}
+
+
+/* Make room for one more candidate. The pre-filtered search sizes its buffer
+   once, to the worst case its two counters allow; an exhaustive one cannot,
+   so it grows in blocks and relies on compact_hits to keep the high-water
+   mark near the number of hits actually kept. A block rather than the
+   vector's own doubling, so that a query matching nothing never reallocates
+   past the first one. */
+auto reserve_one_hit(struct searchinfo_s * const searchinfo) -> void
+{
+  constexpr auto growth_block = std::size_t{256};
+  static_assert(growth_block > MAXDELAYED,
+                "a block must hold a whole alignment batch");
+  if (static_cast<std::size_t>(searchinfo->hit_count) == searchinfo->hits_v.size())
+    {
+      searchinfo->hits_v.resize(searchinfo->hits_v.size() + growth_block);
+    }
+}
 }  // anonymous namespace
 
 
@@ -1147,6 +1291,7 @@ auto search_onequery(struct searchinfo_s * searchinfo, Masking const seqmask) ->
 
   /* find database sequences with the most kmer hits */
   search_topscores(searchinfo);
+  record_topscores_threshold(*searchinfo);
 
   /* analyse targets with the highest number of kmer hits */
   searchinfo->accepts = 0;
@@ -1162,30 +1307,10 @@ auto search_onequery(struct searchinfo_s * searchinfo, Masking const seqmask) ->
     {
       elem_t const e = searchinfo->m.pop_last();
 
-      /* the whole buffer, not make_hits_span()'s live prefix: this appends at
-         the fill position, one past the last hit of the query so far */
-      struct hit * const hit = &make_span(searchinfo->hits_v)[static_cast<std::size_t>(searchinfo->hit_count)];
-
-      hit->target = static_cast<int>(e.seqno);
-      hit->count = e.count;
-      hit->strand = searchinfo->strand;
-      hit->rejected = false;
-      hit->accepted = false;
-      hit->aligned = false;
-      hit->weak = false;
-      hit->nwalignment.clear();
-
-      /* Test some accept/reject criteria before alignment */
-      if (search_acceptable_unaligned(*searchinfo, static_cast<int>(e.seqno)))
+      if (begin_candidate(searchinfo, Candidate{e.seqno, e.count}))
         {
           ++delayed;
         }
-      else
-        {
-          hit->rejected = true;
-        }
-
-      searchinfo->hit_count++;
 
       if (delayed == MAXDELAYED)
         {
@@ -1196,6 +1321,64 @@ auto search_onequery(struct searchinfo_s * searchinfo, Masking const seqmask) ->
   if (delayed > 0)
     {
       align_delayed(searchinfo);
+    }
+
+  searchinfo->lma.reset();  // frees the aligner (also freed by ~searchinfo_s on unwind)
+}
+
+
+auto search_onequery_exhaustive(struct searchinfo_s * searchinfo) -> void
+{
+  /* The whole database is the candidate set, so there is no k-mer sample to
+     take, nothing to rank, and no early stop: every target is offered to the
+     same accept/align/finalize machinery search_onequery drives, in database
+     order. searchinfo->dbindex is not read at all on this path, which is why
+     the caller need not build an index. */
+  searchinfo->hit_count = 0;
+
+  search16_qprep(*searchinfo->s, View<char>{searchinfo->qsequence});
+
+  struct Scoring const scoring = scoring_from_options(*searchinfo->parameters);
+
+  searchinfo->lma = make_unique<LinearMemoryAligner>(scoring);
+
+  searchinfo->accepts = 0;
+  searchinfo->rejects = 0;
+  searchinfo->finalized = 0;
+
+  auto const seqcount = searchinfo->db->getsequencecount();
+
+  /* align_delayed stops settling a batch once either counter reaches its
+     bound. The caller clamps both to the database size, and a query has at
+     most that many candidates in total, so neither can be reached before the
+     last of them has been settled -- the batch tail it would otherwise skip
+     cannot exist here. */
+  assert(searchinfo->parameters->opt_maxaccepts >= static_cast<int64_t>(seqcount));
+  assert(searchinfo->parameters->opt_maxrejects >= static_cast<int64_t>(seqcount));
+
+  int delayed = 0;
+
+  for (uint64_t target = 0; target < seqcount; ++target)
+    {
+      reserve_one_hit(searchinfo);
+
+      /* no shared-k-mer count to report: none was computed */
+      if (begin_candidate(searchinfo, Candidate{static_cast<unsigned int>(target), 0}))
+        {
+          ++delayed;
+        }
+
+      if (delayed == MAXDELAYED)
+        {
+          align_delayed(searchinfo);
+          delayed = 0;
+          compact_hits(searchinfo);
+        }
+    }
+  if (delayed > 0)
+    {
+      align_delayed(searchinfo);
+      compact_hits(searchinfo);
     }
 
   searchinfo->lma.reset();  // frees the aligner (also freed by ~searchinfo_s on unwind)

@@ -95,6 +95,41 @@ inline auto chimera_is_denovo(ChimeraMode const mode) -> bool {
   return mode != ChimeraMode::uchime_ref;
 }
 
+/* --abskew defaults, read by the command line (cli.cc) and by the library
+   path (chimera.cpp), which has no options_selected vector and takes a value
+   below the allowed minimum as "not set". */
+constexpr auto abskew_minimum = 1.0;
+constexpr auto abskew_default = 2.0;
+constexpr auto abskew_default_uchime3 = 16.0;
+constexpr auto abskew_default_chimeras_denovo = 1.0;
+static_assert(abskew_default >= abskew_minimum, "abskew default below its minimum");
+static_assert(abskew_default_uchime3 >= abskew_minimum, "abskew default below its minimum");
+static_assert(abskew_default_chimeras_denovo >= abskew_minimum, "abskew default below its minimum");
+
+inline auto default_abskew(ChimeraMode const mode) noexcept -> double {
+  switch (mode)
+    {
+    case ChimeraMode::uchime3_denovo:
+      return abskew_default_uchime3;
+    case ChimeraMode::chimeras_denovo:
+      return abskew_default_chimeras_denovo;
+    case ChimeraMode::uchime_ref:
+    case ChimeraMode::uchime_denovo:
+    case ChimeraMode::uchime2_denovo:
+    default:
+      return abskew_default;
+    }
+}
+
+/* Range checks of the uchime scoring options: --xn and --dn, and also
+   --mindiffs, --mindiv and --minh in the modes that read them (all but
+   uchime2_denovo and uchime3_denovo). Shared by the command line (cli.cc) and
+   the library (chimera_detect_thread_init), which has no other check of these
+   values. Not noexcept: an out-of-range value is fatal(), which throws in a
+   library session. */
+auto chimera_validate_parameters(struct Parameters const & parameters,
+                                 ChimeraMode mode) -> void;
+
 /* Result of chimera detection for a single query.
    Fields match vsearch's --uchimeout 18-column format.
    For non-chimeric results (flag='N'), only query_label and flag are
@@ -198,7 +233,12 @@ auto chimera_detect_cleanup(struct chimera_info_s * ci) -> void;
    Manages session init/cleanup internally — caller must NOT call
    chimera_session_init/cleanup around this function.
    NOT safe to call concurrently with any other chimera API call.
-   Creates and destroys a thread pool per call.
+   In a VsearchSession, the worker threads and the per-thread chimera state
+   are created at the first call and reused by the next ones, as long as
+   parameters, dbindex, db, mode and opt_threads stay the same (the threads
+   are shared with search_batch and cluster_assign_batch); they are
+   released when the session ends. Called from a thread with no session, it
+   creates and destroys them at each call.
    Requires: parameters configured (same one passed to the VsearchSession
    constructor), database loaded and indexed.
    results: caller-allocated span of queries.size() elements (checked by

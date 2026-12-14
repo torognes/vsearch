@@ -1,4 +1,4 @@
-% vsearch-userfields(7) version 2.32.0 | vsearch manual
+% vsearch-userfields(7) version 2.33.0 | vsearch manual
 % Torbjørn Rognes, Tomás Flouri, and Frédéric Mahé
 #(../commands/fragments/date.md)
 
@@ -38,7 +38,8 @@ for a description of the alignment model and identity definitions.
   the target), `I` (insertion, i.e. a gap in the query). Empty if
   there is no alignment. See
   [`vsearch-cigar(5)`](../formats/vsearch-cigar.5.md) for a description
-  of the operation alphabet.
+  of the operation alphabet. With `--search_oligodb`, the aligned
+  region only, without the terminal gaps.
 
 `caln`
 : Compact pairwise alignment in CIGAR format (Compact Idiosyncratic
@@ -48,7 +49,8 @@ for a description of the alignment model and identity definitions.
   exact-match shorthand appears only in `--uc` output). Empty if
   there is no alignment. See
   [`vsearch-cigar(5)`](../formats/vsearch-cigar.5.md) for a complete
-  description.
+  description. With `--search_oligodb`, the aligned region only,
+  without the terminal gaps.
 
 `qrow`
 : Query segment as seen in the pairwise alignment, with gap characters
@@ -128,6 +130,15 @@ The `lo`/`hi` variants span the whole sequence, from 1 to its length
 exclude terminal gaps and report the span of the actual aligned
 residues. The `lor`/`hir` variants report the same span as `lo`/`hi`,
 counted from zero rather than from one.
+
+With `--search_oligodb`, where an oligo (the target) is aligned to a
+small region of a long query, `qlo`, `qhi`, `tlo` and `thi` (and
+`qlor`, `qhir`, `tlor` and `thir`) report the span of that region
+instead, terminal gaps excluded: the positions of the occurrence in the
+query, and the part of the oligo aligned. On a minus-strand hit, `qlo`
+and `qhi` are positions on the plus strand of the query, swapped
+(`qlo` > `qhi`). See
+[`vsearch-search_oligodb(1)`](../commands/vsearch-search_oligodb.1.md).
 
 `qlo`
 : First nucleotide of the query aligned with the target: 1 when there
@@ -268,6 +279,14 @@ counted from zero rather than from one.
 : BLAST definition, equivalent to `id1` for global pairwise
   alignments. Always equal to `id1`.
 
+`id5`
+: Score-based definition, computed from the alignment score `raw`
+  rather than from column counts: 100 * (1.0 - [(`--match` * *L* -
+  `raw`) / ((`--match` - `--mismatch`) * *L*)]), where *L* is the
+  shortest sequence length, clamped to the range 0.0 to 100.0. Reported
+  whatever the value of `--iddef`, and 0.0 when `--match` is not
+  greater than `--mismatch`. See `--iddef`.
+
 
 ## Coverage
 
@@ -286,9 +305,15 @@ counted from zero rather than from one.
 
 `raw`
 : Raw alignment score (negative, zero, or positive integer). The score
-  is the sum of match rewards minus mismatch penalties, gap opening
-  penalties, and gap extension penalties, using the parameters set by
-  `--match`, `--mismatch`, `--gapopen`, and `--gapext`.
+  is the sum of the scores of the aligned pairs (`--match` for a match,
+  `--mismatch` for a mismatch, zero for a pair involving an ambiguous
+  symbol, or `--mismatch` for a pair involving an N when `--n_mismatch`
+  is given), minus the gap penalties set by `--gapopen` and `--gapext`.
+  A gap of length *k* costs its opening penalty plus (*k* - 1)
+  extension penalties. See
+  [`vsearch-pairwise_alignment_parameters(7)`](./vsearch-pairwise_alignment_parameters.7.md).
+  With `--search_oligodb`, `raw` is the number of differences of the
+  alignment instead (the same value as `diffs`).
 
 `bits`
 : Bit score. Not computed for nucleotide alignments. Always 0.
@@ -334,7 +359,7 @@ vsearch \
     --userfields query+target+id+alnlen+mism
 ```
 
-Output all five identity definitions side by side for comparison:
+Output all six identity definitions side by side for comparison:
 
 ```sh
 vsearch \
@@ -342,7 +367,7 @@ vsearch \
     --db db.fasta \
     --id 0.0 \
     --userout identity_comparison.tsv \
-    --userfields query+target+id0+id1+id2+id3+id4
+    --userfields query+target+id0+id1+id2+id3+id4+id5
 ```
 
 Report each hit as a list of its differences alone, with the target

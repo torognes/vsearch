@@ -187,6 +187,17 @@ using CompressedStream = std::unique_ptr<void, CompressedStreamDeleter>;
 
 struct Line_fragment;  // defined below; named by the friend declarations
 
+/* What fastx_skip_leading_comments() found before the first FASTA record:
+   'valid' is false if a lone carriage return was seen (the input is then
+   rejected), 'rest' is the number of unread bytes left in the buffer (0 at
+   end of input), 'lines_skipped' the number of comment and blank lines. */
+struct Leading_lines
+{
+  bool valid;
+  uint64_t rest;
+  uint64_t lines_skipped;
+};
+
 struct fastx_s
 {
 private:
@@ -197,6 +208,7 @@ private:
      fasta.cpp and fastq.cpp -- are granted access as friends. */
   friend auto fastx_open(char const * filename, struct Parameters const & parameters) -> std::unique_ptr<fastx_s>;
   friend auto fastx_file_fill_buffer(fastx_s * input_handle) -> uint64_t;
+  friend auto fastx_skip_leading_comments(fastx_s * input_handle) -> Leading_lines;
   friend auto fastx_filter_header(fastx_s * input_handle, HeaderTruncation truncation) -> void;
   friend auto fastx_filter_sequence_length(fastx_s * input_handle) -> void;
   friend auto fasta_next(fastx_s * input_handle, HeaderTruncation truncation, Mapping char_mapping) -> bool;
@@ -335,6 +347,11 @@ public:
   // The detected format is FASTQ (first byte '@'); false for FASTA and for an
   // empty input. Unlike is_fastq_input(), an empty input reports false here.
   auto is_fastq_format() const noexcept -> bool { return is_fastq; }
+  // The input is decompressed on the fly (gzip or bzip2)
+  auto is_compressed() const noexcept -> bool
+  {
+    return (format == Format::gzip) or (format == Format::bzip);
+  }
 
   // Deferred-error mode: a caller reading this handle from worker threads turns
   // it on so a parse error is recorded (see set_deferred_error) instead of
@@ -450,6 +467,10 @@ auto fastx_open(char const * filename, struct Parameters const & parameters) -> 
 auto fastx_filter_sequence_length(fastx_handle input_handle) -> void;
 
 auto fastx_file_fill_buffer(fastx_handle input_handle) -> uint64_t;
+
+// Skip the ';' comment lines and blank lines before the first FASTA record
+// (see fastx.cpp). Called once, from fastx_open().
+auto fastx_skip_leading_comments(fastx_handle input_handle) -> Leading_lines;
 
 
 /* Line-reading primitives shared by the FASTA and FASTQ record parsers.

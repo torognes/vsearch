@@ -76,7 +76,7 @@ namespace {
 /* Name and field, side by side. Order is presentation only: the parser
    matches on the name and returns the enumerator sitting next to it, so
    entries may be inserted or reordered freely. */
-constexpr std::size_t userfield_count = 53;
+constexpr std::size_t userfield_count = 54;
 
 /* Adding a Userfield enumerator without adding its name here would leave the
    new field unparseable from the command line; tie the two counts together
@@ -134,6 +134,7 @@ auto valid_userfields()
     {"id2",      Userfield::id2},
     {"id3",      Userfield::id3},
     {"id4",      Userfield::id4},
+    {"id5",      Userfield::id5},
     {"qilo",     Userfield::qilo},
     {"qihi",     Userfield::qihi},
     {"tilo",     Userfield::tilo},
@@ -183,7 +184,7 @@ auto parse_userfields_arg(char const * arg, struct Parameters & parameters) -> b
         }
 
       std::string const field(ptr, static_cast<std::size_t>(field_length));
-      auto const * const found =
+      auto const found =
         std::find_if(valid_names.cbegin(), valid_names.cend(),
                      [&field](std::pair<char const *, Userfield> const & entry) -> bool {
                        return field == entry.first;

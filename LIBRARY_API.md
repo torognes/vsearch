@@ -67,8 +67,6 @@ The three components are also available individually as
 ### Static library
 
 ```bash
-./autogen.sh                 # from a git checkout only; a tarball ships the build files
-./configure
 make -C src libvsearch.a
 ```
 
@@ -85,24 +83,35 @@ For projects that build vsearch as a dependency via CMake:
 include(ExternalProject)
 ExternalProject_Add(vsearch_build
     SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/path/to/vsearch
-    CONFIGURE_COMMAND sh -c "./autogen.sh && ./configure --disable-pdfman --disable-zlib --disable-bzip2"
-    BUILD_COMMAND make -C src libvsearch.a
+    CONFIGURE_COMMAND ""
+    BUILD_COMMAND make -C src libvsearch.a ZLIB=0 BZIP2=0
     BUILD_IN_SOURCE TRUE
     INSTALL_COMMAND ""
 )
 ```
 
-On macOS cross-compilation (arm64 runner targeting x86_64), pass
-`-arch x86_64` via `CXXFLAGS` and `CFLAGS`, and set
-`--host=x86_64-apple-darwin` on the configure command.
+There is no configure step, and nothing to generate: the build system is
+four hand-written Makefiles, tracked like any other source file. A git
+checkout and a release tarball build identically.
 
-The generated autotools files are not tracked in git. Run `./autogen.sh`
-(or `autoreconf -fi`) once after cloning, and again after modifying
-`configure.ac` or a `Makefile.am`. A release tarball ships them, so
-building from one needs no autoconf or automake at all. Either way,
-maintainer mode is disabled (`AM_MAINTAINER_MODE`), so `make` will not
-attempt to regenerate them at build time: no matching autoconf/automake
-version is needed, and timestamps do not matter.
+Cross-compilation is expressed by naming the compiler, because
+`src/Makefile` asks it what it targets with `-dumpmachine` and picks the
+architecture and OS backends from the answer, deriving the C compiler,
+`ar` and `ranlib` to match:
+
+```bash
+make -C src libvsearch.a CXX=aarch64-linux-gnu-g++
+```
+
+On macOS this matters more than it looks. `-arch x86_64` in `CXXFLAGS`
+does **not** change what `-dumpmachine` reports, so an arm64 host would
+select the aarch64 backend while compiling x86-64 code. Put the target in
+the compiler instead:
+
+```bash
+make -C src libvsearch.a CXX="clang++ --target=x86_64-apple-darwin" \
+                         CC="clang --target=x86_64-apple-darwin"
+```
 
 ### Link dependencies
 
@@ -111,10 +120,13 @@ Required:
 - `-lpthread` (threading primitives)
 - `-ldl` (dynamic library loading)
 
-Optional (detected at configure time, can be disabled):
+Optional, and **not** link dependencies: zlib and bzip2 are opened at run
+time with `dlopen`, so neither `-lz` nor `-lbz2` appears on any link line.
+What is detected at build time is only the presence of their headers,
+which decides whether the support is compiled in at all:
 
-- `-lz` (zlib — `--disable-zlib` to omit)
-- `-lbz2` (bzip2 — `--disable-bzip2` to omit)
+- `zlib.h` (gzip input — `make ZLIB=0` to omit)
+- `bzlib.h` (bzip2 input — `make BZIP2=0` to omit)
 
 ### Include path
 
@@ -258,6 +270,13 @@ may run concurrently in different threads (each owning its own objects), and
 nested sessions on one thread compose (the previous recoverable-error mode is
 saved and restored). Every program in `api_examples/` uses `VsearchSession`.
 
+The session also owns the worker threads of the batch functions
+(`search_batch`, `chimera_detect_batch`, `cluster_assign_batch`) and the
+per-thread state they reuse from one call to the next; its destructor joins
+the threads and frees that state. See
+[Batch functions and the session's thread pool](#batch-functions-and-the-sessions-thread-pool).
+Destroy a session on the thread that constructed it.
+
 ### Re-initialization
 
 Multiple sequential sessions in the same process are supported.
@@ -271,7 +290,7 @@ See `api_examples/example_reinit.cc` for a tested multi-session example.
 
 | Function | Description |
 |----------|-------------|
-| `VsearchSession session(Parameters &)` | Open a session (C++ RAII): the constructor resolves sentinels, applies the config, and enables the recoverable-error mode on the calling thread; the destructor restores the previous mode at scope exit. Non-copyable and non-movable. |
+| `VsearchSession session(Parameters &)` | Open a session (C++ RAII): the constructor resolves sentinels, applies the config, and enables the recoverable-error mode on the calling thread; the destructor restores the previous mode at scope exit, and joins and frees the batch functions' threads and per-thread state. Non-copyable and non-movable. |
 | `vsearch_apply_defaults_fixups(Parameters &)` | Resolve a struct's sentinel values (called by the `VsearchSession` constructor; exposed for inspection). |
 
 ---
@@ -492,12 +511,16 @@ De novo mode is inherently sequential (single-threaded).
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `opt_wordlength` | `int64_t` | 8 | K-mer length. Set before opening the `VsearchSession`. |
-| `opt_minh` | `double` | 0.28 | Minimum h-score for chimera classification. |
-| `opt_xn` | `double` | 8.0 | Weight of no votes. |
-| `opt_dn` | `double` | 1.4 | Pseudo-count prior for votes. |
-| `opt_mindiv` | `double` | 0.8 | Minimum divergence. |
-| `opt_mindiffs` | `int64_t` | 3 | Minimum differences from parents. |
-| `opt_abskew` | `double` | 2.0 | Abundance skew (de novo mode). |
+| `opt_minh` | `double` | 0.28 | Minimum h-score for chimera classification. Must be > 0, except in `ChimeraMode::uchime2_denovo` and `ChimeraMode::uchime3_denovo`, which do not read it. |
+| `opt_xn` | `double` | 8.0 | Weight of no votes. Must be > 1. |
+| `opt_dn` | `double` | 1.4 | Pseudo-count prior for votes. Must be > 0. |
+| `opt_mindiv` | `double` | 0.8 | Minimum divergence. Must be > 0, except in `ChimeraMode::uchime2_denovo` and `ChimeraMode::uchime3_denovo`, which do not read it. |
+| `opt_mindiffs` | `int` | 3 | Minimum differences from parents. Must be > 0, except in `ChimeraMode::uchime2_denovo` and `ChimeraMode::uchime3_denovo`, which do not read it. |
+| `opt_abskew` | `double` | unset | Abundance skew (de novo mode). Unset (below 1.0): the default of the matching command, 2.0 (16.0 for `ChimeraMode::uchime3_denovo`, 1.0 for `ChimeraMode::chimeras_denovo`). |
+
+An out-of-range value is fatal (a `VsearchError` in a session) when
+`chimera_detect_init()`, `chimera_detect_thread_init()` or
+`chimera_detect_batch()` starts, with the command line's message.
 
 ### Functions
 
@@ -512,6 +535,7 @@ De novo mode is inherently sequential (single-threaded).
 | `chimera_detect_single(ci, query, result)` | Detect chimera for one query, given as a `query_record_s`. Returns 0 on success. Fatal on an empty query sequence. |
 | `chimera_detect_init(ci, parameters, dbindex, db)` | Convenience: `session_init` + `thread_init`. Single-threaded only. |
 | `chimera_detect_cleanup(ci)` | Convenience: `thread_cleanup` + `session_cleanup`. Single-threaded only. |
+| `chimera_detect_batch(parameters, dbindex, db, queries, results, mode)` | Detect chimeras for a `View<query_record_s>` across `opt_threads` threads; `results` is a `Span` of `queries.size()`. Manages its own session and per-thread init; in a session, reuses the session's threads and per-thread state (see [Batch functions and the session's thread pool](#batch-functions-and-the-sessions-thread-pool)). |
 
 ---
 
@@ -595,7 +619,7 @@ counts into `result_counts`.
 | `opt_id` | `double` | 0.0 | Minimum identity threshold (0.0–1.0). |
 | `opt_maxaccepts` | `int64_t` | 1 | Stop after N accepted hits. |
 | `opt_maxrejects` | `int64_t` | 32 | Stop after N rejected candidates. |
-| `opt_iddef` | `int64_t` | 2 | Identity definition (0–4). |
+| `opt_iddef` | `IdentityDefinition` | `edit_distance_no_terminal_gaps` | Identity definition (enumerators numbered 0–5, as `--iddef`). |
 | `opt_wordlength` | `int64_t` | 8 | K-mer length for candidate selection. |
 | `opt_strand` | `bool` | `false` | `false` = plus strand only, `true` = both strands. |
 
@@ -608,7 +632,7 @@ counts into `result_counts`.
 | `search_session_init(ss, parameters, dbindex, db)` | Initialize session. Call after DB indexed. Respects `opt_strand`. Stores a reference to `dbindex`, which must outlive the session. |
 | `search_session_single(ss, query, results)` | Search one query, given as a `query_record_s`; `results` is a `Span` whose size caps the hits reported. Returns the number written. Both strands when `opt_strand` is true. Do not share a search session across threads (give each thread its own). |
 | `search_session_cleanup(ss)` | Free per-session resources. Call before `search_session_free`. |
-| `search_batch(parameters, dbindex, db, queries, results, max_per, counts)` | Bulk-parallel search of `dbindex`, over a `View<query_record_s>`. `results` is a `Span` of `queries.size() * max_per`, `counts` a `Span` of `queries.size()`. Internally uses `opt_threads`. |
+| `search_batch(parameters, dbindex, db, queries, results, max_per, counts)` | Bulk-parallel search of `dbindex`, over a `View<query_record_s>`. `results` is a `Span` of `queries.size() * max_per`, `counts` a `Span` of `queries.size()`. Internally uses `opt_threads`; in a session, reuses the session's threads and per-thread state (see [Batch functions and the session's thread pool](#batch-functions-and-the-sessions-thread-pool)). |
 
 ---
 
@@ -665,7 +689,7 @@ cluster_session_free(cs);
 | `opt_id` | `double` | 0.0 | Identity threshold for cluster membership. |
 | `opt_strand` | `bool` | `false` | `false` = plus strand only, `true` = both strands. |
 | `opt_maxaccepts` | `int64_t` | 1 | Accepts before stopping search. |
-| `opt_maxrejects` | `int64_t` | 32 | Rejects before stopping search. |
+| `opt_maxrejects` | `int64_t` | 32 | Rejects before stopping search. The library default is that of `--cluster_size`; `--cluster_fast` uses 8, so set 8 to reproduce a `--cluster_fast` run. |
 
 ### Functions
 
@@ -675,7 +699,8 @@ cluster_session_free(cs);
 | `cluster_session_free(cs)` | Free session state. Null-safe. |
 | `cluster_session_init(cs, parameters, dbindex, db)` | Initialize session. DB must be sorted; `dbindex.prepare()` called but NOT `add_all_sequences`. Stores a reference to `dbindex` (mutated as centroids are added); it must outlive the session. |
 | `cluster_assign_single(cs, seqno, result)` | Assign one sequence. Must be called in seqno order (0, 1, 2, ...). |
-| `cluster_session_cleanup(cs)` | Free session resources. |
+| `cluster_assign_batch(cs, start_seqno, results)` | Assign `results.size()` sequences from `start_seqno` on, searching with `opt_threads` threads. Ascending, non-overlapping ranges. In a session, `cs` keeps its search slots between calls and the searches run on the session's threads (see [Batch functions and the session's thread pool](#batch-functions-and-the-sessions-thread-pool)). |
+| `cluster_session_cleanup(cs)` | Free session resources, including the batch search slots. |
 
 ---
 
@@ -794,7 +819,7 @@ batch as it chooses.
 
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
-| `opt_fastq_ascii` | `int64_t` | 33 | ASCII offset for quality scores. |
+| `opt_fastq_ascii` | `int` | 33 | ASCII offset for quality scores. |
 | `opt_fastq_minovlen` | `int64_t` | 10 | Minimum overlap length. |
 | `opt_fastq_maxdiffs` | `int64_t` | 10 | Maximum mismatches in overlap. |
 | `opt_fastq_maxdiffpct` | `double` | 100.0 | Maximum mismatch percentage in overlap. |
@@ -887,7 +912,7 @@ interior). This matches the internal scoring convention.
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `opt_id` | `double` | 0.0 | Minimum identity (0.0–1.0). |
-| `opt_iddef` | `int64_t` | 2 | Identity definition (0=CD-HIT, 1=edit distance, 2=default, 3=marine bio, 4=BLAST). |
+| `opt_iddef` | `IdentityDefinition` | `edit_distance_no_terminal_gaps` | Identity definition: `cd_hit` (0), `edit_distance` (1), `edit_distance_no_terminal_gaps` (2, default), `marine_biological_lab` (3), `blast` (4), `score_based` (5; requires `opt_match` > `opt_mismatch`). |
 | `opt_maxaccepts` | `int64_t` | 1 | Stop after N accepted hits. |
 | `opt_maxrejects` | `int64_t` | 32 | Stop after N rejected candidates. |
 | `opt_maxhits` | `int64_t` | 0 | Maximum total hits (0 = unlimited, resolved by fixups). |
@@ -1124,6 +1149,7 @@ any previous allocation. No action is required from the caller.
 | Session init (`chimera_session_init`, etc.) | Single-threaded. |
 | Per-thread init (`chimera_detect_thread_init`, etc.) | Safe for different instances. |
 | Computation (`chimera_detect_single`, `search_session_single`, etc.) | Thread-safe with per-thread state. |
+| Batch functions (`search_batch`, `chimera_detect_batch`, `cluster_assign_batch`) | Called from the session's thread, one at a time; they run on the session's own worker threads. |
 | Cleanup | Single-threaded. Join all threads first. |
 
 ### Rules
@@ -1150,6 +1176,51 @@ any previous allocation. No action is required from the caller.
 
 6. **Masking:** `dust_single()` is thread-safe. `dust_all()` operates
    on the database and is single-threaded.
+
+7. **Batch functions run on the session's threads.** Call them from the
+   thread that opened the session, one at a time (see below).
+
+### Batch functions and the session's thread pool
+
+`search_batch`, `chimera_detect_batch` and `cluster_assign_batch` spread a
+batch over `parameters.opt_threads` threads. In a session they share one pool
+of worker threads, owned by the `VsearchSession`:
+
+- **Lifetime.** The pool is created at the first batch call, with
+  `opt_threads - 1` worker threads (the calling thread takes a share of every
+  batch), and created again if a later call asks for another `opt_threads`.
+  The per-thread working state of `search_batch` and `chimera_detect_batch`
+  (k-mer counters, aligners, hit buffers) is built at their first call and
+  kept by the session; it is built again when a call's inputs differ from the
+  ones it was built for (another `Parameters`, `Dbindex` or `Database` object,
+  another database size, `opt_strand` or `opt_threads`, or for chimeras
+  another `ChimeraMode`). The search slots of `cluster_assign_batch` are kept
+  by its `cluster_session_s` until `cluster_session_cleanup()`. The
+  `VsearchSession` destructor joins the threads and frees the state; the state
+  never reads the database or the index when freed, so the session may outlive
+  them.
+- **Configuration is read when the state is built.** Configure `Parameters`
+  before opening the session, as always: a field changed afterwards (other than
+  `opt_threads`) may not reach state built by an earlier batch call.
+- **Which session.** A batch function uses the innermost session open on the
+  calling thread. Called from a thread with no session, it creates threads and
+  state for that call only, and releases them when it returns. So a session's
+  pool is only ever used from the thread that opened it: batch calls on one
+  session run one at a time, and independent sessions in different threads
+  each have their own pool. Destroy a session on the thread that constructed
+  it.
+- **Errors.** A fatal error while `search_batch` or `chimera_detect_batch` is
+  processing queries ends the process, as it always has (it happens on a
+  worker thread, or on the calling thread, which runs its share of the batch
+  in the same mode). A fatal error raised by `cluster_assign_batch` on the
+  calling thread throws `VsearchError` after the other threads have finished
+  their share; the session's pool stays usable.
+- **Batch size.** Reusing the threads and state brought the fixed cost of a
+  call from 0.1-1.1 ms down to 3-32 µs (measured at 8 to 24 threads, 20k 18S
+  V9 references). A batch of 8 queries is already about 5 times faster than
+  the single-query API, and batches of 8 queries per thread reach most of the
+  throughput: at 24 threads, 6.4 µs per query for batches of 64 against 5.0
+  µs for batches of 4096 (search).
 
 ---
 
@@ -1185,14 +1256,25 @@ Clang). SIMD instruction flags (`-msse2`, `-mssse3`) are applied when
 
 ### Build configuration flags
 
-| Flag | Effect |
+Passed on the `make` command line, not to a configure script.
+
+| Variable | Effect |
 |------|--------|
-| `--disable-zlib` | Omit gzip support |
-| `--disable-bzip2` | Omit bzip2 support |
-| `--disable-pdfman` | Skip PDF manual generation |
-| `--enable-debug` | Debug build: assertions on, `_GLIBCXX_DEBUG`, extra warnings |
-| `--enable-sanitize` | Address and undefined-behaviour sanitizers (native builds only) |
-| `--enable-profiling` | Profiling build (`-pg -O1`) |
+| `ZLIB=0` | Omit gzip support |
+| `BZIP2=0` | Omit bzip2 support |
+| `MANPAGES=0` | Do not build or install the manual pages |
+| `COMPLETION=0` | Do not install the shell completion scripts |
+| `DEBUG=1` | Debug build: assertions on, `_GLIBCXX_DEBUG`, extra warnings |
+| `SANITIZE=1` | Address and undefined-behaviour sanitizers (native builds only); combines with any flavour |
+| `PROFILE=1` | Profiling build (`-pg -O1`) |
+| `COVERAGE=1` | Coverage build (`--coverage`) |
+| `PREFIX=DIR` | Installation prefix (default `/usr/local`) |
+| `CXX=`, `CC=` | Compiler; also selects the cross target |
+
+A consumer linking against `libvsearch.a` has to build it with the same
+flavour it links with. `DEBUG=1` in particular changes the layout of
+`std::vector` through `_GLIBCXX_DEBUG`, so mixing a debug library with a
+release consumer miscompiles silently rather than failing to link.
 
 ---
 

@@ -1,4 +1,4 @@
-% vsearch-uchime_ref(1) version 2.32.0 | vsearch manual
+% vsearch-uchime_ref(1) version 2.33.0 | vsearch manual
 % Torbjørn Rognes, Tomás Flouri, and Frédéric Mahé
 #(./fragments/date.md)
 
@@ -9,14 +9,15 @@ vsearch \-\-uchime_ref --- detect chimeras using a reference database
 
 # SYNOPSIS
 
-| **vsearch** **\-\-uchime_ref** _fastafile_ (**\-\-borderline** | **\-\-chimeras** | **\-\-nonchimeras** | **\-\-uchimealns** | **\-\-uchimeout**) _filename_ **\-\-db** _dbfile_ \[_options_]
+| **vsearch** **\-\-uchime_ref** _fastxfile_ (**\-\-borderline** | **\-\-chimeras** | **\-\-nonchimeras** | **\-\-uchimealns** | **\-\-uchimeout**) _filename_ **\-\-db** _dbfile_ \[_options_]
 
 
 # DESCRIPTION
 
 The vsearch command `--uchime_ref` detects chimeric sequences present
-in the fasta-formatted *fastafile* by comparing them against a
-reference database of chimera-free sequences (option `--db`).
+in the fasta- or fastq-formatted *fastxfile* (quality values are
+ignored) by comparing them against a reference database of
+chimera-free sequences (option `--db`).
 Sequences are compared on their *plus* strand only; `--strand both`
 is not supported by `--uchime_ref` and is rejected.
 
@@ -40,10 +41,10 @@ Chimeras can only be detected if their parents, or sufficiently close
 relatives, are present in the reference database. Unlike the *de
 novo* methods, `--uchime_ref` does not require abundance annotations.
 Multithreading is supported: queries are distributed over the
-available threads, so the order of the entries written to
-`--borderline`, `--chimeras`, `--nonchimeras`, `--uchimealns` and
-`--uchimeout` may vary from run to run when more than one thread is
-used. The results themselves do not depend on the thread count.
+available threads, and their results are written in the order of the
+queries in *fastxfile*. The entries written to `--borderline`,
+`--chimeras`, `--nonchimeras`, `--uchimealns` and `--uchimeout`, and
+their order, are therefore the same whatever the number of threads.
 
 Both `--db` and at least one output option must be specified.
 
@@ -56,9 +57,9 @@ reference database.
 
 ## mandatory options
 
-`--uchime_ref` *fastafile*
-: Detect chimeras in the fasta-formatted *fastafile* using a
-  reference database.
+`--uchime_ref` *fastxfile*
+: Detect chimeras in the fasta- or fastq-formatted *fastxfile*
+  (quality values are ignored) using a reference database.
 
 #(./fragments/option_db_uchime_ref.md)
 

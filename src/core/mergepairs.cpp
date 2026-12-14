@@ -119,7 +119,7 @@ inline auto get_qual(char const quality_symbol, struct Parameters const & parame
   assert(quality_symbol >= 33);
   assert(quality_symbol <= 126);
 
-  auto const quality_value = static_cast<int>(quality_symbol - parameters.opt_fastq_ascii);
+  auto const quality_value = quality_symbol - parameters.opt_fastq_ascii;
 
   /* An out-of-range value is recorded on the read pair (not signalled to any
      shared state); the caller stops processing this pair and, on the CLI path,
@@ -150,7 +150,7 @@ inline auto q_to_p(int const quality_symbol, struct Parameters const & parameter
   assert(quality_symbol >= 33);
   assert(quality_symbol <= 126);
 
-  auto const quality_value = static_cast<int>(quality_symbol - parameters.opt_fastq_ascii);
+  auto const quality_value = quality_symbol - parameters.opt_fastq_ascii;
 
   // refactor: extract branch to a separate operation
   if (quality_value < low_quality_threshold) {
@@ -295,7 +295,10 @@ auto precompute_qual(struct Parameters const & parameters) -> QualityTables
 
           // Use a minimum mismatch penalty
 
-          tables.mism_score[x][y] = std::min(std::log2((1.0 - p) / 0.75), merge_mismatchmax);
+          // 1.0 - p, expanded: subtracting p from 1.0 cancels about
+          // nine digits when both bases are high quality
+          auto const p_mismatch = px + py - (px * py * 4.0 / 3.0);
+          tables.mism_score[x][y] = std::min(std::log2(p_mismatch / 0.75), merge_mismatchmax);
         }
     }
   return tables;
@@ -465,10 +468,29 @@ auto merge(merge_data_t & a_read_pair, QualityTables const & tables,
 
 
 namespace {
+/* What the diagonal search settled on, returned by value rather than written
+   onto the read pair. The distinction is not cosmetic: storing these three
+   into a_read_pair from inside optimize() -- even after the diagonal loop has
+   finished -- stops the compiler keeping the read pair's members in registers
+   across that loop, and costs it about 250 extra data reads per pair, some 5
+   million over twenty thousand pairs. Returned in registers it costs nothing
+   measurable. Measured with cachegrind on 2026-09-20.
+
+   Deliberately no default member initialisers: C++11 would then refuse the
+   aggregate initialisation used at every return site below. */
+struct Alignment
+{
+  int64_t offset;   /* the best diagonal found, whatever the verdict */
+  int64_t diffs;    /* mismatches over the overlap at that diagonal */
+  int64_t overlap;  /* aligned length there; zero when nothing qualified */
+  bool accepted;    /* false when a gate below rejected the pair */
+};
+
+
 auto optimize(merge_data_t & a_read_pair,
               struct kh_handle_s & kmerhash,
               QualityTables const & tables,
-              struct Parameters const & parameters) -> int64_t
+              struct Parameters const & parameters) -> Alignment
 {
   /* Merge-acceptance thresholds, relaxed for short overlaps. Derived here from
      the run's opt_fastq_minovlen (threaded via parameters; clamped to >= 5 by
@@ -488,6 +510,12 @@ auto optimize(merge_data_t & a_read_pair,
   auto best_score = 0.0;
   int64_t best_i = 0;
   int64_t best_diffs = 0;
+  /* the number of aligned positions actually compared at best_i. It equals
+     best_i only when neither read overhangs the other; when one of them does,
+     best_i counts the overhanging bases too, which are never compared. The
+     maxdiffpct and minovlen tests below are both specified on the overlap
+     region (see the manual), so they use this value, not best_i. */
+  int64_t best_overlap = 0;
 
   auto hits = 0;
 
@@ -580,6 +608,7 @@ auto optimize(merge_data_t & a_read_pair,
               best_score = score;
               best_i = i;
               best_diffs = diffs;
+              best_overlap = overlap;
             }
         }
     }
@@ -587,46 +616,67 @@ auto optimize(merge_data_t & a_read_pair,
   if (hits > 1)
     {
       a_read_pair.reason = Reason::repeat;
-      return 0;
+      return Alignment{best_i, best_diffs, best_overlap, false};
     }
 
-  if ((not parameters.opt_fastq_allowmergestagger) and (best_i > a_read_pair.fwd_trunc))
+  /* A pair is staggered when a read runs past the other's 5' end, and
+     best_i exceeds a read's length exactly when that read is the one being
+     run past. Testing fwd_trunc alone caught only the reverse read's 3'
+     overhang; with reads of equal length the two cases coincide, but once
+     truncation makes the forward read the longer one (--fastq_truncqual,
+     --fastq_trunclen*, or unequal input), the mirror case slipped through
+     and was merged with the forward overhang silently dropped. Testing the
+     shorter read covers both directions; equivalently, best_overlap <
+     best_i, since the overlap falls short of the offset by exactly the two
+     overhangs. */
+  auto const shorter_read = std::min(a_read_pair.fwd_trunc, a_read_pair.rev_trunc);
+
+  if ((not parameters.opt_fastq_allowmergestagger) and (best_i > shorter_read))
     {
       a_read_pair.reason = Reason::staggered;
-      return 0;
+      return Alignment{best_i, best_diffs, best_overlap, false};
     }
 
   if (best_diffs > parameters.opt_fastq_maxdiffs)
     {
       a_read_pair.reason = Reason::maxdiffs;
-      return 0;
+      return Alignment{best_i, best_diffs, best_overlap, false};
     }
 
-  if ((100.0 * static_cast<double>(best_diffs) / static_cast<double>(best_i)) > parameters.opt_fastq_maxdiffpct)
+  /* When no diagonal ever qualified, best_diffs and best_overlap are both
+     zero and this is 0.0/0.0. The NaN that produces compares false, so the
+     pair falls through to the kmers test below, which is the one that
+     describes it. That is load-bearing, not an oversight: guarding the
+     division with best_overlap > 0 reads better and was tried, but it
+     perturbs register allocation in the diagonal loop above and cost five
+     million extra data reads per twenty thousand pairs -- about 1% of the
+     command's single-threaded runtime, for no change in behaviour. Measured
+     2026-09-20 with cachegrind; left as it is on purpose. */
+  if ((100.0 * static_cast<double>(best_diffs) / static_cast<double>(best_overlap)) > parameters.opt_fastq_maxdiffpct)
     {
       a_read_pair.reason = Reason::maxdiffpct;
-      return 0;
+      return Alignment{best_i, best_diffs, best_overlap, false};
     }
 
   if (kmers == 0)
     {
       a_read_pair.reason = Reason::nokmers;
-      return 0;
+      return Alignment{best_i, best_diffs, best_overlap, false};
     }
 
   if (best_score < merge_minscore)
     {
       a_read_pair.reason = Reason::minscore;
-      return 0;
+      return Alignment{best_i, best_diffs, best_overlap, false};
     }
 
   /* the effective minimum overlap is at least 5: the CLI path requires it and
      the library entry (mergepairs_single) threads a Parameters copy clamped to
      >= 5, so this reads the effective value from parameters (E1). */
-  if (best_i < parameters.opt_fastq_minovlen)
+  if (best_overlap < parameters.opt_fastq_minovlen)
     {
       a_read_pair.reason = Reason::minovlen;
-      return 0;
+      return Alignment{best_i, best_diffs, best_overlap, false};
     }
 
   int const mergelen = static_cast<int>(a_read_pair.fwd_trunc + a_read_pair.rev_trunc - best_i);
@@ -634,16 +684,16 @@ auto optimize(merge_data_t & a_read_pair,
   if (mergelen < parameters.opt_fastq_minmergelen)
     {
       a_read_pair.reason = Reason::minmergelen;
-      return 0;
+      return Alignment{best_i, best_diffs, best_overlap, false};
     }
 
   if (mergelen > parameters.opt_fastq_maxmergelen)
     {
       a_read_pair.reason = Reason::maxmergelen;
-      return 0;
+      return Alignment{best_i, best_diffs, best_overlap, false};
     }
 
-  return best_i;
+  return Alignment{best_i, best_diffs, best_overlap, true};
 }
 }  // anonymous namespace
 
@@ -771,12 +821,24 @@ auto process(merge_data_t & a_read_pair,
         }
     }
 
-  a_read_pair.offset = 0;
+  /* all zero when the pair never reached the aligner, which is what the
+     report needs to see: no alignment to describe */
+  Alignment alignment = {0, 0, 0, false};
 
   if (not skip)
     {
-      a_read_pair.offset = optimize(a_read_pair, kmerhash, tables, parameters);
+      alignment = optimize(a_read_pair, kmerhash, tables, parameters);
     }
+
+  /* the search result, kept whatever the verdict, so that a pair rejected by
+     one of optimize()'s gates can still be described */
+  a_read_pair.alignment_offset = alignment.offset;
+  a_read_pair.alignment_diffs = alignment.diffs;
+  a_read_pair.alignment_overlap = alignment.overlap;
+
+  /* and the offset the rest of the pipeline acts on, which stays zero unless
+     the alignment passed every gate */
+  a_read_pair.offset = alignment.accepted ? alignment.offset : 0;
 
   if (a_read_pair.offset > 0)
     {

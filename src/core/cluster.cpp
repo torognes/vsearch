@@ -69,6 +69,7 @@
 #include "core/attributes.hpp"
 #include "core/db.hpp"
 #include "core/dbindex.hpp"
+#include "core/discarded_message.hpp"
 #include "core/fasta.hpp"
 #include "core/linmemalign.hpp"
 #include "core/mask.hpp"
@@ -83,14 +84,18 @@
 #include "utils/decimal_digits.hpp"  // decimal::to_text
 #include "utils/number_of_strands.hpp"
 #include "utils/print_view.hpp"  // fprint
-#include "utils/threads.hpp"
+#include "utils/round_pool.hpp"  // RoundPool
+#include "utils/batch_sizer.hpp"  // BatchSizer, batch_times_s
+#include "core/batch_session.hpp"  // current_batch_session
 #include "utils/reverse_complement.hpp"
 #include "utils/sequence_digest.hpp"
 #include <cassert>
-#include <algorithm>  // std::copy, std::count, std::minmax_element, std::max_element, std::min
+#include <algorithm>  // std::copy, std::count, std::count_if, std::minmax_element, std::max_element, std::min
 #include <array>
+#include <atomic>  // std::atomic
+#include <chrono>  // std::chrono::steady_clock, std::chrono::duration
 #include <cstddef>  // std::ptrdiff_t, std::size_t
-#include <cstdint>  // int64_t, uint64_t
+#include <cstdint>  // int64_t, uint64_t, std::uint8_t
 #include <cstdio>  // std::FILE, std::fprintf
 #include <iterator>  // std::next
 #include <limits>
@@ -166,14 +171,6 @@ struct cluster_cli_state_s
     : parameters(params), mode(cluster_mode) {}
 };
 
-/* per-thread slice of queries assigned for the current round; owned by
-   cluster_work_pool_s (the threading primitives live inside its ThreadRunner) */
-struct thread_work_s
-{
-  int query_first;
-  int query_count;
-};
-
 
 namespace {
 
@@ -229,11 +226,23 @@ inline auto cluster_query_core(struct searchinfo_s & si, struct Database const &
 }
 
 
+/* headroom past the k-mer counters for their SIMD stores:
+   16 * sizeof(count_t) = 32 bytes */
+constexpr auto kmer_counter_padding = 16U;
+
+
+/* Whether a query's searchinfo_s gets k-mer counters of its own, or
+   borrows a thread's for each search (the worker pool's query slots, see
+   CounterLoan) */
+enum struct KmerCounters : unsigned char { owned, borrowed };
+
+
 auto cluster_query_init(struct searchinfo_s & si, int const seqcount, int const tophits,
                         struct Database const & db,
                         struct Parameters const & parameters,
                         struct Dbindex const & dbindex,
-                        bool const unoise_acceptance) -> void
+                        bool const unoise_acceptance,
+                        KmerCounters const counters) -> void
 {
   /* initialisation of data for one thread; run once for each thread */
   /* thread specific initialiation */
@@ -250,12 +259,14 @@ auto cluster_query_init(struct searchinfo_s & si, int const seqcount, int const 
      vectors themselves (RAII), so a fatal() unwinding out of a partial init or
      a query frees them. */
 
-  static constexpr auto overflow_padding = 16U;  // 16 * sizeof(count_t) = 32 bytes headroom
   si.qsequence_v.resize(db.getlongestsequence());
   si.qsequence = make_span(si.qsequence_v).first(0);
 
-  si.kmers_v.reserve(static_cast<std::size_t>(seqcount) + overflow_padding);
-  si.kmers_v.resize(static_cast<std::size_t>(seqcount));
+  if (counters == KmerCounters::owned)
+    {
+      si.kmers_v.reserve(static_cast<std::size_t>(seqcount) + kmer_counter_padding);
+      si.kmers_v.resize(static_cast<std::size_t>(seqcount));
+    }
   si.hits_v.resize(static_cast<std::size_t>(tophits));
 
   /* si.uh (a Uniquer value member) is ready to use as default-constructed */
@@ -276,63 +287,140 @@ auto cluster_query_exit(struct searchinfo_s & si) -> void
   /* the kmer counts, the hits and the query sequence live in the searchinfo_s
      vectors (kmers_v/hits_v/qsequence_v), which free their own storage. */
 }
+
+
+/* Lends a thread's k-mer counters to the query slot it searches, and takes
+   them back when the search is over, also when fatal() throws (library
+   sessions). Only search_topscores() reads them, during the search, and it
+   clears what it reads, so the slots can share them. A swap: it keeps the
+   reserved headroom and costs nothing. */
+class CounterLoan
+{
+public:
+  CounterLoan(std::vector<count_t> & lender, struct searchinfo_s & borrower) noexcept
+    : lender_(lender), borrower_(borrower)
+  {
+    borrower_.kmers_v.swap(lender_);
+  }
+  ~CounterLoan()
+  {
+    borrower_.kmers_v.swap(lender_);
+  }
+  CounterLoan(CounterLoan const &) = delete;
+  CounterLoan(CounterLoan &&) = delete;
+  auto operator=(CounterLoan const &) -> CounterLoan & = delete;
+  auto operator=(CounterLoan &&) -> CounterLoan & = delete;
+
+private:
+  std::vector<count_t> & lender_;
+  struct searchinfo_s & borrower_;
+};
 }  // anonymous namespace
 
 
 /* Self-contained per-invocation worker pool for the clustering search phase.
-   It owns the per-thread searchinfo_s arrays, the per-round query slices, and
-   its own ThreadRunner, so a caller drives its own pool with no shared
-   file-static state (E4) — this is what lets cluster_assign_batch() stop
-   borrowing the CLI path's si_plus/si_minus/thread_work/cluster_threadrunner
-   via a save/restore hack.
+   It owns the searchinfo_s arrays (one entry per query slot of a round: one
+   to eight per thread, as the round width adapts, see BatchSizer) and its
+   own worker threads, so a caller drives its own
+   pool with no shared file-static state (E4) — this is what lets
+   cluster_assign_batch() stop borrowing the CLI path's si_plus/si_minus/
+   thread_work/cluster_threadrunner via a save/restore hack.
+
+   In a library session, cluster_assign_batch() keeps its pool from one call
+   to the next, in its cluster_session_s, and lends it the session's worker
+   threads at each call (PoolThreads::lent) instead: the pool then owns no
+   threads. Either way, the calling thread searches with the workers (see
+   RoundPool, utils/round_pool.hpp).
 
    Similar to the Scanner class in swarm (src/utils/scanner.{h,cc}), the sister
-   project's equivalent abstraction: the per-thread search state is a member
-   vector, the worker reads its own slice, and the ThreadRunner is held as the
-   last-created member whose lambda captures `this` — so the object must keep a
-   stable address and is non-copyable/non-movable. */
+   project's equivalent abstraction: the search state is a member vector, and
+   the worker threads are the last-created member, their lambda capturing
+   `this` — so the object must keep a stable address and is
+   non-copyable/non-movable.
+
+   A round is `queries` contiguous query slots. The main thread opens it
+   through a RoundGate (utils/round_gate.hpp, driven by a RoundPool), then
+   claims slots with the workers from one atomic counter, and waits for them
+   before the serial
+   analysis. Which thread searches a slot does not matter: each slot has its
+   own searchinfo_s, and the search reads only the index, which the serial
+   phase alone extends. With a ThreadRunner and one fixed slot per worker, a
+   woken worker started late (the last one of a round 420 us after the
+   round, at 24 threads, against about 100 us per query) and every round
+   waited for it: the search phase ran at 17-30 % of its threads' capacity. */
+/* The round width (queries per round) is chosen as the run goes by a
+   BatchSizer (utils/batch_sizer.hpp), between one and eight queries per
+   thread. A round lasts as long as its slowest query, so the other threads
+   wait at its end, a loss that wider rounds spread over more queries. But
+   each query of a round is also compared, serially, with the new centroids
+   found before it in the same round (evaluate_extra_hits), and that fixup
+   grows with the width. The sizer weighs the idle time measured in the
+   rounds against the fixup time the callers measure (record_fixup). The
+   results do not depend on the width. Measured with fixed widths
+   (2026-09-25, 50k 18S V9 amplicons): four queries per thread was the best
+   at 8 threads, two to four at 24.
+
+   The slots of a round beyond the first nthreads are initialized when a
+   round first uses them. The k-mer counters, one per database sequence,
+   belong to the threads, which lend them to the slots they search (see
+   CounterLoan): a slot holds only its query and its hits. */
+namespace {
+/* whether a cluster_work_pool_s creates its worker threads, or searches with
+   threads lent at each call (a library session's, see lend_threads) */
+enum struct PoolThreads : std::uint8_t { owned, lent };
+}  // anonymous namespace
+
 struct cluster_work_pool_s
 {
   struct Parameters const & parameters;  // run config, read by the workers (E1)
   struct Dbindex const & dbindex;       // k-mer index the workers search
   struct Database const & db;           // sequence database the workers query
-  std::vector<searchinfo_s> si_plus;    // one entry per thread
+  std::vector<searchinfo_s> si_plus;    // one entry per query slot
   std::vector<searchinfo_s> si_minus;   // empty unless searching both strands
-  std::vector<thread_work_s> thread_work;
-  std::unique_ptr<ThreadRunner> runner;  // constructed last; lambda captures this
 
   cluster_work_pool_s(int const nthreads, int const seqcount,
                       int const tophits, bool const need_minus,
                       struct Parameters const & params,
                       struct Dbindex const & index,
                       struct Database const & database,
-                      bool const unoise_acceptance)
+                      bool const unoise_acceptance,
+                      PoolThreads const pool_threads)
     : parameters(params),
       dbindex(index),
       db(database),
-      si_plus(static_cast<std::size_t>(nthreads)),
-      si_minus(need_minus ? static_cast<std::size_t>(nthreads) : std::size_t{0}),
-      thread_work(static_cast<std::size_t>(nthreads))
+      seqcount_(seqcount),
+      tophits_(tophits),
+      unoise_acceptance_(unoise_acceptance),
+      sizer(static_cast<std::size_t>(nthreads)),
+      busy(static_cast<std::size_t>(nthreads), 0.0),
+      counters(static_cast<std::size_t>(nthreads))
   {
-    for (auto & si : si_plus)
+    for (auto & thread_counters : counters)
       {
-        cluster_query_init(si, seqcount, tophits, db, parameters, dbindex, unoise_acceptance);
-        si.strand = 0;
+        thread_counters.reserve(static_cast<std::size_t>(seqcount) + kmer_counter_padding);
+        thread_counters.resize(static_cast<std::size_t>(seqcount));
       }
-    for (auto & si : si_minus)
+    si_plus.resize(sizer.largest());
+    if (need_minus)
       {
-        cluster_query_init(si, seqcount, tophits, db, parameters, dbindex, unoise_acceptance);
-        si.strand = 1;
+        si_minus.resize(sizer.largest());
       }
-    runner = make_unique<ThreadRunner>(static_cast<std::size_t>(nthreads),
-                                       [this](uint64_t const t) -> void { worker(t); });
+    initialize_slots(sizer.size());
+    if (pool_threads == PoolThreads::lent)
+      {
+        return;  // the threads are lent by the caller (lend_threads)
+      }
+    /* the calling thread is the last of the nthreads: it searches too */
+    own_threads_ = make_unique<RoundPool>(static_cast<std::size_t>(nthreads - 1));
+    threads_ = own_threads_.get();
   }
 
   ~cluster_work_pool_s()
   {
-    runner.reset();  // join the workers before freeing the buffers they read
-    for (auto & si : si_plus) { cluster_query_exit(si); }
-    for (auto & si : si_minus) { cluster_query_exit(si); }
+    /* join the workers before freeing the buffers they read */
+    own_threads_.reset();
+    for (auto & si : make_span(si_plus).first(initialized)) { cluster_query_exit(si); }
+    for (auto & si : make_span(si_minus).first(std::min(initialized, si_minus.size()))) { cluster_query_exit(si); }
   }
 
   cluster_work_pool_s(cluster_work_pool_s const &) = delete;
@@ -340,65 +428,177 @@ struct cluster_work_pool_s
   auto operator=(cluster_work_pool_s const &) -> cluster_work_pool_s & = delete;
   auto operator=(cluster_work_pool_s &&) -> cluster_work_pool_s & = delete;
 
-  /* worker body: process this thread's assigned slice of the current round */
-  auto worker(uint64_t const t) -> void
+  /* claim and search query slots of the current round until none is left;
+     thread is the caller's index in busy */
+  auto search_round(std::size_t const thread) -> void
   {
-    auto const & work = thread_work[t];
-    for (int q = 0; q < work.query_count; q++)
+    auto const started = std::chrono::steady_clock::now();
+    while (true)
       {
-        auto const query = static_cast<std::size_t>(work.query_first + q);
-        cluster_query_core(si_plus[query], db, parameters);
+        auto const slot = next_query.fetch_add(1);
+        if (slot >= round_queries)
+          {
+            break;
+          }
+        auto const query = static_cast<std::size_t>(slot);
+        {
+          CounterLoan const loan(counters[thread], si_plus[query]);
+          cluster_query_core(si_plus[query], db, parameters);
+        }
         if (not si_minus.empty())
           {
+            CounterLoan const loan(counters[thread], si_minus[query]);
             cluster_query_core(si_minus[query], db, parameters);
           }
       }
+    busy[thread] += std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                                  started).count();
   }
 
-  /* distribute `queries` across the threads and run one round */
+  /* how many queries the next round should hold */
+  auto round_width() const noexcept -> int { return static_cast<int>(sizer.size()); }
+
+  /* search query slots 0 .. queries - 1 with the workers: one round */
   auto wakeup(int const queries) -> void
   {
-    int const nthreads = static_cast<int>(thread_work.size());
-    int const active = queries > nthreads ? nthreads : queries;
-    int queries_rest = queries;
-    int threads_rest = active;
-    int query_next = 0;
-    for (int t = 0; t < nthreads; t++)
-      {
-        auto const tdx = static_cast<std::size_t>(t);
-        if (t < active)
-          {
-            thread_work[tdx].query_first = query_next;
-            thread_work[tdx].query_count = (queries_rest + threads_rest - 1) / threads_rest;
-            queries_rest -= thread_work[tdx].query_count;
-            query_next += thread_work[tdx].query_count;
-            --threads_rest;
-          }
-        else
-          {
-            thread_work[tdx].query_first = query_next;
-            thread_work[tdx].query_count = 0;
-          }
-      }
-    /* Wake only the workers that were handed queries: the ones above `active`
-       were just given query_count = 0, so waking and joining them is pure
-       condition-variable round trip. With queries_per_thread == 1 every round
-       but the last of a run (or of a cluster_assign_batch() call) is exactly
-       nthreads queries wide, so this bites on the final round -- and on every
-       call of a batch shorter than the pool. Both callers stop their loop when
-       the input is exhausted, so `queries` is never 0. */
-    assert(active >= 1);
-    runner->run(static_cast<std::size_t>(active));
+    /* both callers stop their loop when the input is exhausted */
+    assert(queries >= 1);
+    assert(queries <= static_cast<int>(si_plus.size()));
+    initialize_slots(static_cast<std::size_t>(queries));
+    round_queries = queries;
+    next_query.store(0);
+    assert(threads_ != nullptr);
+    auto const started = std::chrono::steady_clock::now();
+    /* the calling thread searches too, as thread busy.size() - 1 */
+    threads_->run([this](std::size_t const thread) -> void { search_round(thread); });
+    round_wall = std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                               started).count();
   }
+
+  /* after the serial phase of a round: the time it spent comparing queries
+     with the new centroids of their own round (evaluate_extra_hits) */
+  auto record_fixup(double const fixup_wall) noexcept -> void
+  {
+    /* the workers' clocks are read after wait_round(), so they are final */
+    auto round_busy = 0.0;
+    for (auto & thread_busy : busy)
+      {
+        round_busy += thread_busy;
+        thread_busy = 0.0;
+      }
+    sizer.record(batch_times_s{round_wall, round_busy, fixup_wall});
+  }
+
+  /* PoolThreads::lent: the threads that search the next rounds with the
+     calling thread, which must outlive those rounds */
+  auto lend_threads(RoundPool & threads) noexcept -> void
+  {
+    /* the pool owns no threads: own_threads_ is set exactly when the
+       constructor was given PoolThreads::owned */
+    assert(own_threads_ == nullptr);
+    assert(threads.worker_count() + 1 == busy.size());
+    threads_ = &threads;
+  }
+
+  /* the number of threads searching each round, calling thread included */
+  auto thread_count() const noexcept -> std::size_t { return busy.size(); }
+
+private:
+  /* cluster_query_init() the slots up to count, if not done yet */
+  auto initialize_slots(std::size_t const count) -> void
+  {
+    for (; initialized < count; ++initialized)
+      {
+        auto & plus = si_plus[initialized];
+        cluster_query_init(plus, seqcount_, tophits_, db, parameters, dbindex, unoise_acceptance_,
+                           KmerCounters::borrowed);
+        plus.strand = 0;
+        if (si_minus.empty())
+          {
+            continue;
+          }
+        auto & minus = si_minus[initialized];
+        cluster_query_init(minus, seqcount_, tophits_, db, parameters, dbindex, unoise_acceptance_,
+                           KmerCounters::borrowed);
+        minus.strand = 1;
+      }
+  }
+
+  int const seqcount_;                  // for the slots initialized later
+  int const tophits_;
+  bool const unoise_acceptance_;
+  std::size_t initialized = 0;          // slots cluster_query_init()ed so far
+  BatchSizer sizer;                     // round width
+  double round_wall = 0.0;              // seconds, last round
+  std::vector<double> busy;             // seconds searching, per thread, last round
+  /* the k-mer counters, one array per thread, lent to each slot the thread
+     searches (see CounterLoan): a round can hold up to eight slots per
+     thread, and each array has one entry per database sequence */
+  std::vector<std::vector<count_t>> counters;
+  /* declared after si_plus/si_minus, as before: members are initialized in
+     declaration order, and the threads, started last in the constructor,
+     read everything above them */
+  int round_queries = 0;                // query slots in the current round
+  std::atomic<int> next_query {0};      // next slot to claim in the round
+  RoundPool * threads_ = nullptr;       // the threads searching the rounds
+  /* PoolThreads::owned: every thread but the caller's; started last, the
+     rounds they run call search_round() on this */
+  std::unique_ptr<RoundPool> own_threads_;
 };
 
 
 namespace {
+/* --minclustersize and --maxclustersize (issue #263): the outputs written
+   once clusters are complete (--clusters, --centroids, --consout, --msaout,
+   --profile) keep only the clusters whose size is in range. The size is the
+   one --uc C records report: the member count, or the sum of the members'
+   abundances with --sizein. --uc and the OTU tables are not filtered. */
+auto passes_cluster_size_filter(int64_t const cluster_abundance,
+                                struct Parameters const & parameters) noexcept -> bool
+{
+  return (cluster_abundance >= parameters.opt_minclustersize) and
+    (cluster_abundance <= parameters.opt_maxclustersize);
+}
+
+
+auto has_cluster_size_filtered_output(struct Parameters const & parameters) noexcept -> bool
+{
+  return (parameters.opt_clusters != nullptr) or (parameters.opt_centroids != nullptr) or
+    (parameters.opt_consout != nullptr) or (parameters.opt_msaout != nullptr) or
+    (parameters.opt_profile != nullptr);
+}
+
+
+/* "minclustersize 2: 15 clusters discarded." on stderr (a warning: no --quiet
+   gate, as for the other discarded counts) and in the log */
+auto report_discarded_clusters(char const * const option_name,
+                               int64_t const threshold,
+                               uint64_t const discarded,
+                               struct Parameters const & parameters) -> void
+{
+  if (discarded == 0) { return; }
+  vsearch::print_discarded(stderr, option_name, threshold, discarded,
+                           vsearch::DiscardedItem::cluster);
+  if (parameters.fp_log != nullptr)
+    {
+      vsearch::print_discarded(parameters.fp_log, option_name, threshold, discarded,
+                               vsearch::DiscardedItem::cluster);
+      fprint(parameters.fp_log, '\n');
+    }
+}
+
+
 auto relabel_otu(int const clusterno, View<char> const sequence, struct Parameters const & parameters) -> std::string
 {
   if (parameters.opt_relabel != nullptr)
     {
       return std::string(parameters.opt_relabel) + std::to_string(clusterno + 1);
+    }
+  if (parameters.opt_relabel_at)
+    {
+      /* --relabel @: the ticker here counts clusters, not records, which is
+         what the OTU names of --otutabout and its siblings are numbered by */
+      return parameters.opt_relabel_sample + '.' + std::to_string(clusterno + 1);
     }
   if (parameters.opt_relabel_self)
     {
@@ -418,6 +618,17 @@ auto relabel_otu(int const clusterno, View<char> const sequence, struct Paramete
 }
 
 
+/* Whether any --relabel* option asks for a name of our own, rather than the
+   record's own header, in the OTU table. Exactly the set relabel_otu() above
+   answers for: when this is false it would return an empty string. */
+auto otu_is_relabelled(struct Parameters const & parameters) -> bool
+{
+  return (parameters.opt_relabel != nullptr) or parameters.opt_relabel_at or
+    parameters.opt_relabel_self or parameters.opt_relabel_sha1 or
+    parameters.opt_relabel_md5;
+}
+
+
 auto cluster_core_results_hit(struct cluster_cli_state_s & state,
                               struct hit const * best,
                               int const clusterno,
@@ -432,7 +643,7 @@ auto cluster_core_results_hit(struct cluster_cli_state_s & state,
 
   if (needs_otu_table(state.parameters))
     {
-      if ((state.parameters.opt_relabel != nullptr) or state.parameters.opt_relabel_self or state.parameters.opt_relabel_sha1 or state.parameters.opt_relabel_md5)
+      if (otu_is_relabelled(state.parameters))
         {
           std::string const label = relabel_otu(clusterno,
                                                  db.sequence_view(static_cast<uint64_t>(best->target)),
@@ -545,7 +756,7 @@ auto cluster_core_results_nohit(struct cluster_cli_state_s & state,
 
   if (needs_otu_table(state.parameters))
     {
-      if ((state.parameters.opt_relabel != nullptr) or state.parameters.opt_relabel_self or state.parameters.opt_relabel_sha1 or state.parameters.opt_relabel_md5)
+      if (otu_is_relabelled(state.parameters))
         {
           std::string const label = relabel_otu(clusterno, qsequence, state.parameters);
           state.otutable.add(query_head, make_view(label), qsize);
@@ -569,7 +780,7 @@ auto cluster_core_results_nohit(struct cluster_cli_state_s & state,
       fprint(state.fp_uc, "\t*\n");
     }
 
-  if (state.parameters.opt_output_no_hits != 0)
+  if (state.parameters.opt_output_no_hits)
     {
       if (state.fp_userout != nullptr)
         {
@@ -838,7 +1049,7 @@ static auto evaluate_extra_hits(struct searchinfo_s & si,
 
                   hit->aligned = true;
                   hit->nwalignment = std::move(nwcigar);  // owned cigar (empty means no alignment)
-                  hit->nwscore = static_cast<int>(nwscore);
+                  hit->nwscore = nwscore;
                   hit->nwdiff = static_cast<int>(nwdiff);
                   hit->nwgaps = static_cast<int>(nwgaps);
                   hit->nwindels = static_cast<int>(nwindels);
@@ -928,18 +1139,15 @@ auto cluster_core_parallel(struct cluster_cli_state_s & state,
                            int const seqcount, int const tophits,
                            struct Database const & db) -> void
 {
-  constexpr static int queries_per_thread = 1;
-  int const max_queries = queries_per_thread * static_cast<int>(state.parameters.opt_threads);
-
   /* Own worker pool + per-thread search state (E4); see cluster_work_pool_s.
      The local si_plus/si_minus aliases let the loops below read unchanged. */
   cluster_work_pool_s pool(static_cast<int>(state.parameters.opt_threads), seqcount, tophits,
                            state.parameters.opt_strand, state.effective_parameters, state.dbindex, db,
-                           state.mode == ClusterMode::unoise);
+                           state.mode == ClusterMode::unoise, PoolThreads::owned);
   auto & si_plus = pool.si_plus;
   auto & si_minus = pool.si_minus;
 
-  std::vector<int> extra_list(static_cast<std::size_t>(max_queries));
+  std::vector<int> extra_list(si_plus.size());
 
   struct Scoring const scoring = scoring_from_options(state.parameters);
 
@@ -961,6 +1169,7 @@ auto cluster_core_parallel(struct cluster_cli_state_s & state,
       /* read query sequences into the search info (si) for each thread */
 
       int queries = 0;
+      int const max_queries = pool.round_width();
 
       for (int i = 0; i < max_queries; i++)
         {
@@ -968,7 +1177,7 @@ auto cluster_core_parallel(struct cluster_cli_state_s & state,
             {
               int const length = static_cast<int>(db.getsequencelen(static_cast<uint64_t>(seqno)));
 
-              if ((state.mode == ClusterMode::smallmem) and (state.parameters.opt_usersort == 0) and (length > lastlength))
+              if ((state.mode == ClusterMode::smallmem) and (not state.parameters.opt_usersort) and (length > lastlength))
                 {
                   fatal("Sequences not sorted by length and --usersort not specified.");
                 }
@@ -995,6 +1204,7 @@ auto cluster_core_parallel(struct cluster_cli_state_s & state,
 
       /* analyse results */
       int extra_count = 0;
+      auto fixup_wall = 0.0;  /* seconds in evaluate_extra_hits */
 
       for (int i = 0; i < queries; i++)
         {
@@ -1011,11 +1221,14 @@ auto cluster_core_parallel(struct cluster_cli_state_s & state,
                                   make_view(extra_list).first(static_cast<std::size_t>(extra_count)),
                                   lma, tophits, db);
             };
+          auto const fixup_started = std::chrono::steady_clock::now();
           evaluate(si_p);
           for (auto & minus_strand : si_m)
             {
               evaluate(minus_strand);
             }
+          fixup_wall += std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                                      fixup_started).count();
 
           /* find best hit */
           struct hit * best = nullptr;
@@ -1084,6 +1297,7 @@ auto cluster_core_parallel(struct cluster_cli_state_s & state,
 
           sum_nucleotides += static_cast<int>(si_p.qsequence.size());
         }
+      pool.record_fixup(fixup_wall);
 
       progress.update(static_cast<uint64_t>(sum_nucleotides));
     }
@@ -1101,11 +1315,13 @@ auto cluster_core_serial(struct cluster_cli_state_s & state,
 
   bool const unoise_acceptance = (state.mode == ClusterMode::unoise);
   cluster_query_init(si_p.front(), seqcount, tophits, db, state.effective_parameters,
-                     state.dbindex, unoise_acceptance);
+                     state.dbindex, unoise_acceptance,
+                     KmerCounters::owned);
   if (state.parameters.opt_strand)
     {
       cluster_query_init(si_m.front(), seqcount, tophits, db, state.effective_parameters,
-                         state.dbindex, unoise_acceptance);
+                         state.dbindex, unoise_acceptance,
+                         KmerCounters::owned);
     }
 
   /* si_m is a one-element array whether or not the reverse strand is searched,
@@ -1123,7 +1339,7 @@ auto cluster_core_serial(struct cluster_cli_state_s & state,
     {
       int const length = static_cast<int>(db.getsequencelen(static_cast<uint64_t>(seqno)));
 
-      if ((state.mode == ClusterMode::smallmem) and (state.parameters.opt_usersort == 0) and (length > lastlength))
+      if ((state.mode == ClusterMode::smallmem) and (not state.parameters.opt_usersort) and (length > lastlength))
         {
           fatal("Sequences not sorted by length and --usersort not specified.");
         }
@@ -1423,7 +1639,10 @@ auto cluster(char const * dbname, ClusterMode const mode,
             /* performed with first sequence only in each cluster */
             /* the first sequence is always the centroid */
 
-            if (parameters.opt_centroids != nullptr)
+            auto const is_written = passes_cluster_size_filter(
+              cluster_abundance_v[static_cast<std::size_t>(clusterno)], parameters);
+
+            if ((parameters.opt_centroids != nullptr) and is_written)
               {
                 OutputAnnotations annotations {
                   static_cast<uint64_t>(cluster_abundance_v[static_cast<std::size_t>(clusterno)]),
@@ -1458,17 +1677,22 @@ auto cluster(char const * dbname, ClusterMode const mode,
                   }
 
                 ordinal = 0;
-                /* "%s%d": the prefix, then the cluster number in decimal.
-                   A std::string sizes itself, so there is no buffer to get
-                   wrong; std::fopen needs the terminator, which is what
-                   c_str() is for. */
-                std::string const filename =
-                  std::string(parameters.opt_clusters) + decimal::to_text(clusterno);
-                fp_clusters = open_output_file(filename.c_str());
-                if (not fp_clusters)
+                /* a cluster out of the size range gets no file at all, so
+                   that small clusters cost no inodes (issue #263) */
+                if (is_written)
                   {
-                    fatal("Unable to open clusters file for writing ("
-                          + filename + ")");
+                    /* "%s%d": the prefix, then the cluster number in decimal.
+                       A std::string sizes itself, so there is no buffer to get
+                       wrong; std::fopen needs the terminator, which is what
+                       c_str() is for. */
+                    std::string const filename =
+                      std::string(parameters.opt_clusters) + decimal::to_text(clusterno);
+                    fp_clusters = open_output_file(filename.c_str());
+                    if (not fp_clusters)
+                      {
+                        fatal("Unable to open clusters file for writing ("
+                              + filename + ")");
+                      }
                   }
               }
 
@@ -1477,7 +1701,7 @@ auto cluster(char const * dbname, ClusterMode const mode,
 
         /* performed for all sequences */
 
-        if (parameters.opt_clusters != nullptr)
+        if (fp_clusters)  // no file is open for a cluster out of the size range
           {
             ++ordinal;
             fasta_print_db_relabel(fp_clusters.get(), static_cast<uint64_t>(seqno), ordinal, state.db, parameters);
@@ -1496,6 +1720,22 @@ auto cluster(char const * dbname, ClusterMode const mode,
       }
   }
 
+
+  if (has_cluster_size_filtered_output(parameters))
+    {
+      auto const too_small = std::count_if(cluster_abundance_v.cbegin(), cluster_abundance_v.cend(),
+                                           [&parameters](int64_t const abundance) -> bool {
+                                             return abundance < parameters.opt_minclustersize;
+                                           });
+      auto const too_large = std::count_if(cluster_abundance_v.cbegin(), cluster_abundance_v.cend(),
+                                           [&parameters](int64_t const abundance) -> bool {
+                                             return abundance > parameters.opt_maxclustersize;
+                                           });
+      report_discarded_clusters("minclustersize", parameters.opt_minclustersize,
+                                static_cast<uint64_t>(too_small), parameters);
+      report_discarded_clusters("maxclustersize", parameters.opt_maxclustersize,
+                                static_cast<uint64_t>(too_large), parameters);
+    }
 
   auto const summary = ClusterSummary{clusters, singletons, seqcount,
                                       abundance_min, abundance_max};
@@ -1543,13 +1783,15 @@ auto cluster(char const * dbname, ClusterMode const mode,
 
             if (clusterno != lastcluster)
               {
-                if (lastcluster != -1)
+                auto const last_abundance = (lastcluster != -1)
+                  ? cluster_abundance_v[static_cast<std::size_t>(lastcluster)] : 0;
+                if ((lastcluster != -1) and passes_cluster_size_filter(last_abundance, parameters))
                   {
                     /* compute msa & consensus */
                     msa(msaout_handle.get(), consout_handle.get(), profile_handle.get(),
                         lastcluster,
                         make_view(msa_target_list_v).first(static_cast<std::size_t>(msa_target_count)),
-                        cluster_abundance_v[static_cast<std::size_t>(lastcluster)],
+                        last_abundance,
                         state.db,
                         parameters);
                   }
@@ -1568,13 +1810,15 @@ auto cluster(char const * dbname, ClusterMode const mode,
             progress.update(static_cast<uint64_t>(i));
           }
 
-        if (lastcluster != -1)
+        auto const last_abundance = (lastcluster != -1)
+          ? cluster_abundance_v[static_cast<std::size_t>(lastcluster)] : 0;
+        if ((lastcluster != -1) and passes_cluster_size_filter(last_abundance, parameters))
           {
             /* compute msa & consensus */
             msa(msaout_handle.get(), consout_handle.get(), profile_handle.get(),
                 lastcluster,
                 make_view(msa_target_list_v).first(static_cast<std::size_t>(msa_target_count)),
-                cluster_abundance_v[static_cast<std::size_t>(lastcluster)],
+                last_abundance,
                 state.db,
                 parameters);
           }
@@ -1649,6 +1893,10 @@ struct cluster_session_s {
   /* the sequence database this session clusters, supplied by the caller at
      cluster_session_init and installed on the si's; must outlive the session. */
   struct Database const * db = nullptr;
+  /* cluster_assign_batch's search slots in a library session, kept from one
+     call to the next and lent the VsearchSession's threads at each call;
+     freed by cluster_session_cleanup */
+  std::unique_ptr<cluster_work_pool_s> work;
 };
 
 
@@ -1683,6 +1931,7 @@ auto cluster_session_init(struct cluster_session_s * cs, struct Parameters const
   cs->parameters = &parameters;
   cs->dbindex = &dbindex;
   cs->db = &db;
+  cs->work.reset();  // sized for the previous database, if any
 
   /* Set search parameters matching the CLI cluster path.
      seqcount must be set BEFORE cluster_query_init (it sizes the kmers buffer).
@@ -1698,13 +1947,15 @@ auto cluster_session_init(struct cluster_session_s * cs, struct Parameters const
   cs->si = make_unique<searchinfo_s>();
   /* false: the library cluster session has no UNOISE mode to ask for, exactly
      as it had no opt_cluster_unoise to set. */
-  cluster_query_init(*cs->si, cs->seqcount, cs->tophits, db, parameters, *cs->dbindex, false);
+  cluster_query_init(*cs->si, cs->seqcount, cs->tophits, db, parameters, *cs->dbindex, false,
+                     KmerCounters::owned);
   cs->si->strand = 0;
 
   if (parameters.opt_strand)
     {
       cs->si_minus = make_unique<searchinfo_s>();
-      cluster_query_init(*cs->si_minus, cs->seqcount, cs->tophits, db, parameters, *cs->dbindex, false);
+      cluster_query_init(*cs->si_minus, cs->seqcount, cs->tophits, db, parameters, *cs->dbindex, false,
+                         KmerCounters::owned);
       cs->si_minus->strand = 1;
     }
 
@@ -1791,6 +2042,40 @@ auto cluster_assign_single(struct cluster_session_s * cs,
 }
 
 
+namespace {
+/* cluster_assign_batch's search slots: in a library session, the ones kept in
+   cs (built at the first call, and again when opt_threads changed), lent the
+   session's threads; outside a session, new ones in call_pool, with threads
+   of their own, for this call only. Not noexcept: it allocates and may create
+   threads. */
+auto batch_work_pool(struct cluster_session_s & cluster_session,
+                     std::unique_ptr<cluster_work_pool_s> & call_pool) -> cluster_work_pool_s &
+{
+  struct Parameters const & parameters = *cluster_session.parameters;
+  auto const nthreads = static_cast<int>(parameters.opt_threads);
+  auto * const session = current_batch_session();
+  auto & pool_slot = (session != nullptr) ? cluster_session.work : call_pool;
+  auto const pool_threads = (session != nullptr) ? PoolThreads::lent : PoolThreads::owned;
+  if (pool_slot == nullptr or pool_slot->thread_count() != static_cast<std::size_t>(nthreads))
+    {
+      pool_slot.reset();  // free the stale slots before allocating their successors
+      /* false: as in cluster_session_init(), the library batch path has no UNOISE
+         mode to ask for. */
+      pool_slot = make_unique<cluster_work_pool_s>(nthreads, cluster_session.seqcount,
+                                                   cluster_session.tophits,
+                                                   parameters.opt_strand, parameters,
+                                                   *cluster_session.dbindex, *cluster_session.db,
+                                                   false, pool_threads);
+    }
+  if (session != nullptr)
+    {
+      pool_slot->lend_threads(session->pool(static_cast<std::size_t>(nthreads)));
+    }
+  return *pool_slot;
+}
+}  // anonymous namespace
+
+
 auto cluster_assign_batch(struct cluster_session_s * cs,
                           int const start_seqno,
                           Span<struct cluster_result_s> const results) -> void
@@ -1817,22 +2102,19 @@ auto cluster_assign_batch(struct cluster_session_s * cs,
 
   struct Parameters const & parameters = *cs->parameters;
 
-  constexpr int queries_per_thread = 1;
-  int const max_queries =
-    queries_per_thread * static_cast<int>(parameters.opt_threads);
-
   /* This batch owns its worker pool and per-thread search state via
      cluster_work_pool_s, rather than borrowing the CLI path's file-static
      si_plus/si_minus/thread_work/cluster_threadrunner through a save/restore
      hack (E4). The constructor allocates and cluster_query_init()s the
-     per-thread searchinfo arrays and creates the ThreadRunner; the destructor
-     joins the workers and cluster_query_exit()s them. The local si_plus/
-     si_minus aliases let the loop below read unchanged. */
-  /* false: as in cluster_session_init(), the library batch path has no UNOISE
-     mode to ask for. */
-  cluster_work_pool_s pool(static_cast<int>(parameters.opt_threads), cs->seqcount,
-                           cs->tophits, parameters.opt_strand, parameters, *cs->dbindex, *cs->db,
-                           false);
+     searchinfo arrays and starts the worker threads; the destructor joins
+     the workers and cluster_query_exit()s them. The local si_plus/
+     si_minus aliases let the loop below read unchanged.
+     In a library session, the pool is kept in cs from one call to the next
+     and searches with the session's threads, and the calling thread (see
+     core/batch_session.hpp); outside a session, it lives for this call and
+     owns its threads, as described above. */
+  std::unique_ptr<cluster_work_pool_s> call_pool;
+  auto & pool = batch_work_pool(*cs, call_pool);
   auto & si_plus = pool.si_plus;
   auto & si_minus = pool.si_minus;
 
@@ -1841,7 +2123,7 @@ auto cluster_assign_batch(struct cluster_session_s * cs,
 
   LinearMemoryAligner lma(scoring);
 
-  std::vector<int> extra_list(static_cast<std::size_t>(max_queries));
+  std::vector<int> extra_list(si_plus.size());
 
   int seqno = start_seqno;
   int const end_seqno = start_seqno + count;
@@ -1850,6 +2132,7 @@ auto cluster_assign_batch(struct cluster_session_s * cs,
     {
       /* Load batch of queries */
       int queries = 0;
+      int const max_queries = pool.round_width();
       for (int i = 0; i < max_queries; i++)
         {
           if (seqno < end_seqno)
@@ -1875,6 +2158,7 @@ auto cluster_assign_batch(struct cluster_session_s * cs,
       /* Serial analysis with intra-batch fixup
          (adapted from cluster_core_parallel lines 725-1053) */
       int extra_count = 0;
+      auto fixup_wall = 0.0;  /* seconds in evaluate_extra_hits */
 
       for (int i = 0; i < queries; i++)
         {
@@ -1891,11 +2175,14 @@ auto cluster_assign_batch(struct cluster_session_s * cs,
                                   make_view(extra_list).first(static_cast<std::size_t>(extra_count)),
                                   lma, cs->tophits, *cs->db);
             };
+          auto const fixup_started = std::chrono::steady_clock::now();
           evaluate(si_p);
           for (auto & minus_strand : si_m)
             {
               evaluate(minus_strand);
             }
+          fixup_wall += std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                                      fixup_started).count();
 
           /* Find best hit across strands */
           struct hit const * best = nullptr;
@@ -1947,9 +2234,12 @@ auto cluster_assign_batch(struct cluster_session_s * cs,
 
           free_hit_alignments(si_p, si_m);
         }
+      pool.record_fixup(fixup_wall);
     }
 
-  /* pool's destructor joins the workers and frees the per-thread search state */
+  /* pool's destructor joins the workers and frees the per-thread search state
+     (outside a session; in a session, cs keeps the pool until
+     cluster_session_cleanup) */
 }
 
 
@@ -1965,4 +2255,5 @@ auto cluster_session_cleanup(struct cluster_session_s * cs) -> void
       cluster_query_exit(*cs->si_minus);
       cs->si_minus.reset();
     }
+  cs->work.reset();
 }

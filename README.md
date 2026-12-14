@@ -16,7 +16,7 @@ We have implemented a tool called VSEARCH which supports *de novo* and reference
 
 VSEARCH stands for vectorized search, as the tool takes advantage of parallelism in the form of SIMD vectorization as well as multiple threads to perform accurate alignments at high speed. VSEARCH uses an optimal global aligner (full dynamic programming Needleman-Wunsch), in contrast to USEARCH which by default uses a heuristic seed and extend aligner. This usually results in more accurate alignments and overall improved sensitivity (recall) with VSEARCH, especially for alignments with gaps.
 
-[VSEARCH binaries](https://github.com/torognes/vsearch/releases/latest) are provided for GNU/Linux on five 64-bit processor architectures: x86_64, POWER8 (ppc64le), ARMv8 (aarch64), little-endian 64-bit RISC-V (riscv64), and little-endian 64-bit MIPS (mips64el). Binaries are also provided for macOS (version 10.9 Mavericks or later) on Intel (x86_64) and Apple Silicon (ARMv8), as well as Windows (64-bit, version 7 or higher, on x86_64). VSEARCH contains native SIMD code for three processor architectures (SSE2/SSSE3, AltiVec/VMX/VSX, Neon). In addition, VSEARCH uses the SIMD Everywhere (SIMDe) library to enable building on riscv64, mips64el, and other little-endian architectures, but the performance may be lower than a native implementation.
+[VSEARCH binaries](https://github.com/torognes/vsearch/releases/latest) are provided for GNU/Linux on five 64-bit processor architectures: x86_64, POWER8 (ppc64le), ARMv8 (aarch64), little-endian 64-bit RISC-V (riscv64), and little-endian 64-bit MIPS (mips64el). Binaries are also provided for macOS (version 11 Big Sur or later) on Intel (x86_64) and Apple Silicon (ARMv8), as well as Windows (64-bit, version 7 or higher, on x86_64). VSEARCH contains native SIMD code for three processor architectures (SSE2/SSSE3, AltiVec/VMX/VSX, Neon). In addition, VSEARCH uses the SIMD Everywhere (SIMDe) library to enable building on riscv64, mips64el, and other little-endian architectures, but the performance may be lower than a native implementation.
 
 | CPU \ OS      | GNU/Linux     | macOS  | Windows   |
 | ------------- | :-----------: | :----: | :-------: |
@@ -28,7 +28,7 @@ VSEARCH stands for vectorized search, as the tool takes advantage of parallelism
 
 Various packages, plugins and wrappers for VSEARCH are also available from other sources - see [below](https://github.com/torognes/vsearch#packages-plugins-and-wrappers).
 
-The source code compiles correctly with `gcc` (versions 4.8.5 to 14.0)
+The source code compiles correctly with `gcc` (version 4.8.5 and later)
 and `llvm-clang` (3.8 to 19.0). The source code should also compile on
 [FreeBSD](https://www.freebsd.org/) and
 [NetBSD](https://www.netbsd.org/) systems.
@@ -52,44 +52,49 @@ In the example below, VSEARCH will identify sequences in the file database.fsa t
 **Source distribution** To download the source distribution from a [release](https://github.com/torognes/vsearch/releases) and build the executable and the documentation, use the following commands:
 
 ```
-wget https://github.com/torognes/vsearch/releases/download/v2.32.0/vsearch-2.32.0.tar.gz
-tar xzf vsearch-2.32.0.tar.gz
-cd vsearch-2.32.0
-./configure CFLAGS="-O3" CXXFLAGS="-O3"
-make ARFLAGS="cr"
+wget https://github.com/torognes/vsearch/releases/download/v2.33.0/vsearch-2.33.0.tar.gz
+tar xzf vsearch-2.33.0.tar.gz
+cd vsearch-2.33.0
+make
 sudo make install
 ```
 
-You may customize the installation directory using the `--prefix=DIR` option to `configure`. If the compression libraries [zlib](https://www.zlib.net) and/or [bzip2](https://www.sourceware.org/bzip2/) are installed on the system, they will be detected automatically and support for compressed files will be included in vsearch (see section **Dependencies** below). Support for compressed files may be disabled using the `--disable-zlib` and `--disable-bzip2` options to `configure`. The manual pages are generated from markdown sources with [pandoc](https://pandoc.org/): a release tarball ships them ready-made and needs no pandoc, while building them from a git checkout does. `configure` reports whether it found pandoc, and a build without it simply produces no manual (`--disable-manpages` asks for that explicitly). It is recommended to run configure with the options `CFLAGS="-O3"` and `CXXFLAGS="-O3"`. Other  options may also be applied to `configure`, please run `configure -h` to see them all. The GCC C++ (`g++`) compiler (or `clang`) and `make` are required to build vsearch. The source distribution above ships the generated build files (`configure`, `Makefile.in`, ...), so GNU autoconf and automake are **not** needed to build it. They are needed to build from a git checkout, which does not track those files: run `./autogen.sh` first (autoconf version 2.63 or later), as shown below. The same applies after modifying `configure.ac` or a `Makefile.am`. Version 3.82 or later of `make` may be required on Linux, while version 3.81 is sufficient on macOS.
+There is no `configure` step: vsearch is built by four plain Makefiles, and everything that used to be configured is a variable you pass to `make`. You may customize the installation directory with `make install PREFIX=DIR`. If the compression libraries [zlib](https://www.zlib.net) and/or [bzip2](https://www.sourceware.org/bzip2/) are installed on the system, they will be detected automatically and support for compressed files will be included in vsearch (see section **Dependencies** below); `make ZLIB=0` and `make BZIP2=0` disable them. The manual pages are generated from markdown sources with [pandoc](https://pandoc.org/): a release tarball ships them ready-made and needs no pandoc, while building them from a git checkout does, and a build without it simply produces no manual (`make MANPAGES=0` asks for that explicitly). vsearch compiles at `-O3` by default, which is the level it is tested and released with; `CFLAGS` and `CXXFLAGS` are appended after the defaults rather than replacing them, so `make CXXFLAGS=-O2` lowers the optimization level and leaves everything else in place.
 
-**Out-of-tree (VPATH) builds** `configure` and `make` may be run from a separate, initially empty directory instead of the source tree. All object files, libraries and the final binary are then written under that build directory, leaving the source tree pristine, and several builds (for example debug and release, or different cross-compilation targets) can coexist from a single checkout:
+The GCC C++ (`g++`) compiler, version 4.8 or later, (or `clang`) and GNU `make` are required. Autoconf and automake are **not**, for either the release tarball or a git checkout. GNU make 3.81 is enough; note that FreeBSD's `make` is not GNU make, so build with `gmake` there.
 
+Cross-compiling needs a cross compiler and nothing else — no `--host=`, no toolchain file. The Makefile asks the compiler what it targets and derives the C compiler, `ar` and `ranlib` from it:
+
+```sh
+make CXX=x86_64-w64-mingw32-g++
 ```
-mkdir build && cd build
-../configure CFLAGS="-O3" CXXFLAGS="-O3"
-make ARFLAGS="cr"
+
+**Several builds from one checkout** Object files go under `src/build/<target-triple>-<flavour>/`, so a debug and a release build, or several cross-compilation targets, coexist without rebuilding each other:
+
+```sh
+make                                  # src/build/x86_64-linux-gnu-release/
+make DEBUG=1                          # src/build/x86_64-linux-gnu-debug/
+make CXX=aarch64-linux-gnu-g++        # src/build/aarch64-linux-gnu-release/
 ```
 
-To build VSEARCH on Debian and similar Linux distributions (Ubuntu etc) you'll need the following packages: autoconf, automake, g++, libbz2-dev, make, zlib1g-dev. Include libsimde-dev to build on riscv64 or mips64el.
+The binary is always written to `bin/`, so successive builds do overwrite it; pass `BINDIR=` to keep several (`make BINDIR=bin/aarch64 CXX=aarch64-linux-gnu-g++`). The flavours are `DEBUG`, `PROFILE` and `COVERAGE`, plus `SANITIZE=1`, which combines with any of them.
 
-To build VSEARCH on Fedora and similar Linux distributions (RHEL, Centos etc) you'll need the following packages: autoconf, automake, bzip2-devel, gcc-c++, make, zlib-devel.
+To build VSEARCH on Debian and similar Linux distributions (Ubuntu etc) you'll need the following packages: g++, libbz2-dev, make, zlib1g-dev. Include libsimde-dev to build on riscv64 or mips64el.
 
-Of these, `autoconf` and `automake` are needed to build from a git checkout, which generates the build system with `./autogen.sh`, and after editing `configure.ac` or a `Makefile.am`. A build from the source distribution does not require them, since it ships the generated files.
+To build VSEARCH on Fedora and similar Linux distributions (RHEL, Centos etc) you'll need the following packages: bzip2-devel, gcc-c++, make, zlib-devel.
 
-Instead of downloading the source distribution as a compressed archive, you could clone the repo and build it as shown below. The options to `configure` as described above are still valid.
+Instead of downloading the source distribution as a compressed archive, you could clone the repo and build it as shown below. A checkout builds exactly like the tarball, except that generating the manual needs pandoc; the variables described above still apply.
 
 ```
 git clone https://github.com/torognes/vsearch.git
 cd vsearch
-./autogen.sh
-./configure CFLAGS="-O3" CXXFLAGS="-O3"
-make ARFLAGS="cr"
+make
 sudo make install
 ```
 
 **Binary distribution**: Starting with version 1.4.0, binary distribution files containing pre-compiled binaries as well as the documentation will be made available as part of each [release](https://github.com/torognes/vsearch/releases). The included executables include support for input files compressed by zlib and bzip2 (with files usually ending in `.gz` or `.bz2`).
 
-Binary distributions are provided for x86-64 systems running GNU/Linux, macOS (version 10.7 or higher) or Windows (64-bit, version 7 or higher), 64-bit AMDv8 (aarch64) systems running GNU/Linux or macOS, as well as POWER8 (ppc64le), 64-bit little-endian RISC-V (risv64), and 64-bit little endian MIPS (mips64el) systems running GNU/Linux. A universal macOS binary is also provided. In addition, an x86_64 binary built for the discontinued RHEL 7 and CentOS 7 linux distributions is provided. The other Linux binaries are built on Debian 11 (oldoldstable, Bullseye). Binaries whose name ends in `-static` are available for all Linux architectures except x86_64: they carry the C++ runtime (`libstdc++`/`libgcc`) inside the executable, so they run on systems whose own C++ runtime is older than the one they were built with. They still use the system C library, and the compression libraries are still loaded at run time, so they read gzip and bzip2 input like every other binary. The Windows binary was built with cross compilation using [Mingw-w64](http://mingw-w64.org/).
+Binary distributions are provided for x86-64 systems running GNU/Linux, macOS (version 11 Big Sur or later) or Windows (64-bit, version 7 or higher), 64-bit ARMv8 (aarch64) systems running GNU/Linux or macOS, as well as POWER8 (ppc64le), 64-bit little-endian RISC-V (riscv64), and 64-bit little endian MIPS (mips64el) systems running GNU/Linux. A universal macOS binary is also provided. In addition, an x86_64 binary built for the discontinued RHEL 7 and CentOS 7 linux distributions is provided. The other Linux binaries are built on Debian 11 (oldoldstable, Bullseye). Binaries whose name ends in `-static` are available for all Linux architectures except x86_64: they carry the C++ runtime (`libstdc++`/`libgcc`) inside the executable, so they run on systems whose own C++ runtime is older than the one they were built with. They still use the system C library, and the compression libraries are still loaded at run time, so they read gzip and bzip2 input like every other binary. The Windows binary was built with cross compilation using [Mingw-w64](http://mingw-w64.org/).
 
 Download the appropriate executable for your system using the following commands if you are using a Linux or macOS system:
 
@@ -98,7 +103,7 @@ wget https://github.com/torognes/vsearch/releases/download/v{VERSION}/vsearch-{V
 tar xzf vsearch-{VERSION}-{OS}-{ARCH}.tar.gz
 ```
 
-Replace `{VERSION}` with the VSEARCH version number (e.g. `2.32.0`), `{OS}` with the target operating system (`linux` or `macos`), and `{ARCH}` with the architecture (`x86_64`, `aarch64`, `ppc64le`, `riscv64`, or `mips64el`). You could add `-static` after `{ARCH}` to get a statically compiled version for Linux (except x86_64). The name of the binary for the RHEL 7 and CentOS 7 Linux distributions ends in `-ubi7`.
+Replace `{VERSION}` with the VSEARCH version number (e.g. `2.33.0`), `{OS}` with the target operating system (`linux` or `macos`), and `{ARCH}` with the architecture (`x86_64`, `aarch64`, `ppc64le`, `riscv64`, or `mips64el`). You could add `-static` after `{ARCH}` to get a statically compiled version for Linux (except x86_64). The name of the binary for the RHEL 7 and CentOS 7 Linux distributions ends in `-ubi7`.
 
 Or, if you are using Windows, download and extract (unzip) the contents of this file:
 
@@ -111,15 +116,18 @@ https://github.com/torognes/vsearch/releases/download/v{VERSION}/vsearch-{VERSIO
 **Windows**: You will now have the binary distribution in a folder
 called `vsearch-{VERSION}-win-x86_64`. The vsearch executable is called
 `vsearch.exe`. If you want to be able to call `vsearch.exe`
-from any command prompt window, you can put the VSEARCH executable in
-a folder (for instance `C:\Users\<yourname>\bin`), and add the new
+from any command prompt window, you can put the VSEARCH executable,
+together with the `zlib1.dll` and `libbz2.dll` files found next to it
+in `bin`, in a folder (for instance `C:\Users\<yourname>\bin`), and add the new
 folder to the user `Path`: open the `Environment Variables` window by
 searching for it in the Start menu, `Edit` user variables, add
 `;C:\Users\<yourname>\bin` to the end of the `Path` variable, and save
 your changes. The windows distribution also includes the `libbz2.dll`
 and `zlib1.dll` files required for reading compressed input
-files. These DLL's have been obtained for mingw-w64 from the MSYS2
-platform.
+files. vsearch looks for them only in the folder that holds
+`vsearch.exe`, so keep the three files together. These DLL's have
+been built for mingw-w64: `libbz2.dll` by the MSYS2 platform, and
+`zlib1.dll` by the Debian project.
 
 **Documentation:** The VSEARCH user's manual is a set of manual pages: a hub page listing every command, one page per command, one page per file format, and one page per reference topic. `make install` installs them all; type `man vsearch` for the hub, `man vsearch-usearch_global` for a command, `man 5 vsearch-fastq` for a file format, and `man 7 vsearch-userfields` for a reference topic. They are also readable [online](https://torognes.github.io/vsearch/), and they come with the binary distribution. To install them manually, copy the pages, or create symbolic links to them, in the `man1`, `man5` and `man7` subfolders of a folder included in your `$MANPATH`. Being generated, the pages themselves are not in git: they are built from the markdown sources in [`man`](https://github.com/torognes/vsearch/tree/master/man), which is where a documentation change belongs, and rebuilt with `make -C man regenerate-manpages`. The release history is one of those pages, `man 7 vsearch-history`, and is installed as a plain-text `NEWS` file as well.
 
@@ -128,11 +136,11 @@ platform.
 
 VSEARCH ships completion scripts for **bash**, **zsh** and **fish**, in the [`completion`](./completion) folder. Once installed, pressing the <kbd>Tab</kbd> key while typing a vsearch command line suggests the available commands; once a command is on the line, only the options that this command accepts are offered, values are suggested for options that take a fixed set (`--qmask`, `--dbmask`, `--strand`), and options expecting a file name complete file names, filtered by extension where that makes sense.
 
-`make install` installs all three, in the standard locations for each shell (`$PREFIX/share/bash-completion/completions`, `$PREFIX/share/zsh/site-functions` and `$PREFIX/share/fish/vendor_completions.d`). Distributions that place them elsewhere can say so at configure time, and `--disable-completion` skips them entirely:
+`make install` installs all three, in the standard locations for each shell (`$PREFIX/share/bash-completion/completions`, `$PREFIX/share/zsh/site-functions` and `$PREFIX/share/fish/vendor_completions.d`). Distributions that place them elsewhere can say so, and `COMPLETION=0` skips them entirely:
 
 ```sh
-./configure --with-bashcompdir=/etc/bash_completion.d
-./configure --disable-completion
+make install bashcompdir=/etc/bash_completion.d
+make install COMPLETION=0
 ```
 
 **From the binary distribution**, or to enable completion for a single user without installing system-wide, copy the file your shell needs (or create a symbolic link to it) from the `completion` folder:
@@ -203,14 +211,18 @@ doi: [10.7717/peerj.2584](https://doi.org/10.7717/peerj.2584)
 
 ## Dependencies
 
-Compiling VSEARCH requires either GCC (`g++`) or `clang` and `make`. The autotools (autoconf/automake) are not needed to build the source distribution, which ships the generated build files, and are required to build from a git checkout, which generates them with `./autogen.sh`. Optionally, the header files for the following two optional libraries are required if support for gzip and bzip2 compressed FASTA and FASTQ input files is needed:
+Compiling VSEARCH requires a C++ compiler and `make`. The code is written in C++11, and the oldest supported compiler is GCC 4.8: that version and every more recent one will do, as will `clang`. GCC 4.8 and 4.9 are built and tested by the `linux-gcc-legacy` continuous integration job, and `run_legacy_gcc.sh` runs the same two builds locally.
+
+`make` must be GNU make; version 3.81 is enough, and it is what the GCC 4.8 job builds with. FreeBSD's `make` is BSD make, so use `gmake` there. Nothing else is required: the build system is four hand-written Makefiles, tracked like any other source file, so there is no generation step and no autoconf or automake.
+
+Optionally, the header files for the following two optional libraries are required if support for gzip and bzip2 compressed FASTA and FASTQ input files is needed:
 
 * libz (zlib library) (`zlib.h` header file, available as `zlib1g-dev` on Debian-based distributions) (optional)
 * libbz2 (bzip2lib library) (`bzlib.h` header file, available as `libbz2-dev`on Debian-based distributions) (optional)
 
 VSEARCH will automatically check whether these libraries are available and load them dynamically.
 
-On Windows these libraries are called `zlib1.dll` and `libbz2.dll`. These DLL's are included with the released distribution of vsearch 2.27.0 and later.
+On Windows these libraries are called `zlib1.dll` and `libbz2.dll`. These DLL's are included with the released distribution of vsearch 2.27.0 and later, except 2.32.0 (issue #658), and must stay in the folder that holds `vsearch.exe`.
 
 
 ## VSEARCH license and third party licenses
@@ -226,8 +238,6 @@ VSEARCH includes code derived from Tatusov and Lipman's DUST program that is in 
 VSEARCH includes public domain code written by Alexander Peslyak for the MD5 message digest algorithm.
 
 VSEARCH includes public domain code written by Steve Reid and others for the SHA1 message digest algorithm.
-
-The VSEARCH distribution includes code from GNU Autoconf which normally is available under the GNU General Public License, but may be distributed with the special autoconf configure script exception.
 
 VSEARCH may include code from the [zlib](https://www.zlib.net) library copyright Jean-loup Gailly and Mark Adler, distributed under the [zlib license](https://www.zlib.net/zlib_license.html).
 

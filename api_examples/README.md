@@ -10,8 +10,6 @@ Build the vsearch static library and executable:
 
 ```bash
 cd ..
-./autogen.sh                # from a git checkout only; a tarball ships the build files
-./configure
 make -C src libvsearch.a    # static library for examples
 make -C src                 # executable for ground truth comparison
 ```
@@ -23,7 +21,7 @@ make
 ```
 
 The examples and the library must agree on `_GLIBCXX_DEBUG`, which
-`--enable-debug` adds to the library: it changes the layout of `std::vector`,
+`DEBUG=1` adds to the library: it changes the layout of `std::vector`,
 and therefore of `struct Parameters`, so mixing the two links cleanly and then
 misbehaves at run time. `make` detects which kind of `libvsearch.a` it is
 linking against and matches it, so no flag is needed; pass `GLIBCXX_DEBUG=1`
@@ -126,6 +124,18 @@ per-thread state, which must stay usable afterwards). Also pins the session
 contracts: the `VsearchError::message` carries the fatal text, and a fresh
 `VsearchSession` works after a caught fatal (proving the destructor restored
 the thread's fatal-mode as it left scope). Self-validating.
+
+### example_batch_session
+
+The batch functions (`search_batch`, `chimera_detect_batch`,
+`cluster_assign_batch`) reuse the `VsearchSession`'s worker threads and their
+per-thread state from one call to the next. Checks against the single-query API
+that their results do not depend on it: repeated and interleaved calls of
+several batch sizes with `opt_threads` changed between calls, calls after a
+caught fatal, a call from a thread with no session (which creates its threads
+for the call), calls in a nested session and then in the outer one, and
+`cluster_assign_batch` in chunks with `opt_threads` changed mid-run.
+Self-validating.
 
 ## Test data
 

@@ -1,4 +1,4 @@
-% vsearch-allpairs_global(1) version 2.32.0 | vsearch manual
+% vsearch-allpairs_global(1) version 2.33.0 | vsearch manual
 % Torbjørn Rognes, Tomás Flouri, and Frédéric Mahé
 #(./fragments/date.md)
 
@@ -221,23 +221,15 @@ other search commands, but have no effect with `--allpairs_global`.
 
 #(./fragments/option_band.md)
 
-#(./fragments/option_maxaccepts.md)
-: Ignored: every following sequence is aligned, with no early
-  termination.
+#(./fragments/option_maxaccepts_ignored.md)
 
-#(./fragments/option_maxrejects.md)
-: Ignored: every following sequence is aligned, with no early
-  termination.
+#(./fragments/option_maxrejects_ignored.md)
 
-#(./fragments/option_minwordmatches.md)
-: Ignored: `--allpairs_global` has no *k*-mer pre-filtering stage.
+#(./fragments/option_minwordmatches_ignored.md)
 
-#(./fragments/option_weak_id.md)
-: Ignored: only accepted alignments are reported; weak hits are never
-  written.
+#(./fragments/option_weak_id_ignored.md)
 
-#(./fragments/option_wordlength_8.md)
-: Ignored: `--allpairs_global` builds no *k*-mer index.
+#(./fragments/option_wordlength_ignored.md)
 
 #(./fragments/option_fulldp.md)
 
@@ -289,6 +281,7 @@ vsearch \
 
 # SEE ALSO
 
+[`vsearch-search_global(1)`](./vsearch-search_global.1.md),
 [`vsearch-usearch_global(1)`](./vsearch-usearch_global.1.md),
 [`vsearch-cigar(5)`](../formats/vsearch-cigar.5.md),
 [`vsearch-fasta(5)`](../formats/vsearch-fasta.5.md),

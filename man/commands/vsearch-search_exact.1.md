@@ -1,4 +1,4 @@
-% vsearch-search_exact(1) version 2.32.0 | vsearch manual
+% vsearch-search_exact(1) version 2.33.0 | vsearch manual
 % Torbjørn Rognes, Tomás Flouri, and Frédéric Mahé
 #(./fragments/date.md)
 
@@ -44,13 +44,13 @@ this command does not accept a UDB database (see
 
 At least one output option must be specified. This command is
 multi-threaded: the queries are distributed over the available threads,
-so the order of the entries written to `--alnout`, `--blast6out`,
-`--fastapairs`, `--matched`, `--notmatched`, `--qsegout`, `--samout`,
-`--tsegout`, `--uc` and `--userout` may vary from run to run when more
-than one thread is used. The `--biomout`, `--dbmatched`,
-`--dbnotmatched`, `--mothur_shared_out` and `--otutabout` tables are
-assembled after the search, or written in database order, and keep a
-stable order. The results themselves do not depend on the thread count.
+and their results are written in the order of the queries. The entries
+written to `--alnout`, `--blast6out`, `--fastapairs`, `--matched`,
+`--notmatched`, `--qsegout`, `--samout`, `--tsegout`, `--uc` and
+`--userout`, and their order, are therefore the same whatever the number
+of threads. The `--biomout`, `--dbmatched`, `--dbnotmatched`,
+`--mothur_shared_out` and `--otutabout` tables are assembled after the
+search, or written in database order.
 
 
 # OPTIONS
@@ -248,6 +248,7 @@ vsearch \
 
 # SEE ALSO
 
+[`vsearch-search_global(1)`](./vsearch-search_global.1.md),
 [`vsearch-usearch_global(1)`](./vsearch-usearch_global.1.md),
 [`vsearch-cigar(5)`](../formats/vsearch-cigar.5.md),
 [`vsearch-fasta(5)`](../formats/vsearch-fasta.5.md),

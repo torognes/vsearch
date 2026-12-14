@@ -70,6 +70,7 @@
 #include <array>
 #include <cassert>
 #include <cstddef>  // std::size_t
+#include <cstdint>  // int64_t
 #include <iterator>  // std::distance
 #include <memory>  // std::unique_ptr
 #include <string>  // std::string
@@ -106,7 +107,7 @@ struct hit
 
   /* info about global alignment, including terminal gaps */
 
-  int nwscore;           /* alignment score */
+  int64_t nwscore;       /* alignment score */
   int nwdiff;            /* indels and mismatches in global alignment */
   int nwgaps;            /* gaps in global alignment */
   int nwindels;          /* indels in global alignment */
@@ -136,6 +137,7 @@ struct hit
   double id2;
   double id3;
   double id4;
+  double id5;            /* score-based: see score_based_identity() */
 
   int shortest;          /* length of shortest of query and target */
   int longest;           /* length of longest of query and target */
@@ -159,6 +161,33 @@ inline auto letter_pair_identity(struct hit const & hit) noexcept -> double {
 
 /* type of kmer hit counter element remember possibility of overflow */
 using count_t = unsigned short;
+
+/* where the k-mer hit counters saturate (accumulate_slice_counts): no count
+   ever exceeds it. The denovo chimera batch driver predicts the counts of
+   targets indexed after a search, and caps them here too. */
+constexpr count_t kmer_count_ceiling = INT16_MAX;
+
+/* What a target indexed after a search would have needed to enter that
+   search's top-k-mer-hits heap, recorded by search_topscores() before
+   search_onequery() starts popping the heap. Everything search_onequery()
+   does after search_topscores() depends only on the heap's contents, and a
+   later target has a higher sequence number than every indexed one, so it
+   changes the search's outcome if and only if it would have entered the
+   heap: its k-mer count reaches minmatches (a target holding fewer than
+   --minwordmatches k-mers needs only min(minmatches, its own count)), the
+   heap has a capacity, and it has room or the target has more k-mer hits
+   than weakest, or as many and a shorter length. A heap can be built with
+   no capacity (--usearch_global against a database whose every sequence
+   was discarded) and then takes nothing. The denovo chimera batch driver
+   checks its speculative results against this. */
+struct TopscoresThreshold
+{
+  unsigned int minmatches = 0;
+  std::size_t filled = 0;
+  std::size_t capacity = 0;
+  elem_t weakest {0, 0, 0};  /* the heap's least good element, if filled > 0 */
+};
+
 
 struct searchinfo_s
 {
@@ -201,6 +230,7 @@ struct searchinfo_s
   int accepts = 0;                  /* number of accepts */
   int rejects = 0;                  /* number of rejects */
   Minheap m;                     /* min heap with the top kmer db seqs (owned) */
+  struct TopscoresThreshold topscores_threshold;  /* set by search_topscores() */
   int finalized = 0;
   /* run configuration, set by the per-thread init at each call site (E1
      shared-infra phase). A pointer (default null) so searchinfo_s stays
@@ -274,6 +304,29 @@ auto search_topscores(struct searchinfo_s * searchinfo) -> void;
 
 auto search_onequery(struct searchinfo_s * searchinfo, Masking seqmask) -> void;
 
+/* Which candidate set a query is compared against, and so which of the two
+   drivers above runs and what the per-thread init has to allocate.
+
+   kmer: the targets the word pre-filter selects and ranks (--usearch_global,
+   the clustering commands, the chimera detection, sintax). Needs the k-mer
+   index, the per-sequence counter array and the candidate heap.
+   none: every database sequence, in database order (--search_global). Needs
+   none of those three, which is most of what the search allocates.
+
+   An enum rather than a bool so the call sites read as the choice they make.
+   It lives here, beside the drivers it selects between, rather than in the
+   command that introduced it: core must not include a commands header. */
+enum struct Prefilter : unsigned char { kmer, none };
+
+/* The exhaustive counterpart of search_onequery: no query k-mers are
+   sampled, no candidates are ranked, and every database sequence is offered
+   to the same accept/align/finalize machinery in database order. The hit
+   buffer is compacted between alignment batches, so it holds the hits kept
+   so far plus at most one batch rather than one entry per database sequence
+   -- which is what keeps a brute-force search over a large database from
+   allocating a hit buffer the size of that database, per thread. */
+auto search_onequery_exhaustive(struct searchinfo_s * searchinfo) -> void;
+
 /* both return a mutable pointer into si_p's or si_m's hit buffer -- the caller
    moves the winning alignment string out of it -- so neither can take a
    pointer-to-const searchinfo_s */
@@ -295,6 +348,20 @@ auto search_acceptable_aligned(struct searchinfo_s const & searchinfo,
                                struct hit & hit) -> bool;
 
 auto align_trim(struct hit & hit, struct Parameters const & parameters) -> void;
+
+/* Score-based identity (--iddef 5), in percent: the score the alignment
+   falls short of a perfect ungapped alignment of the shorter sequence,
+   counted in mismatch equivalents (one mismatch costs match - mismatch)
+   and taken from the shorter length. The shorter length makes
+   match * shortest the highest score the pair can reach, so the identity
+   decreases only by what the scoring options charge: a substitution counts
+   as one mismatch, a gap as its --gapopen/--gapext cost over
+   match - mismatch, a pair involving an ambiguous symbol (scored zero) as
+   match / (match - mismatch). Equal to the CD-HIT definition on gapless
+   alignments without ambiguous symbols. Reads hit.nwscore and
+   hit.shortest; clamped to [0, 100]. */
+auto score_based_identity(struct hit const & hit,
+                          struct Parameters const & parameters) noexcept -> double;
 
 /* copies the accepted and weak hits of both strands into `hits`, then drops the
    alignment strings of the ones it did not copy -- hence the mutable si */

@@ -25,12 +25,23 @@ jobs:
         # python3-yaml, zsh and fish are for the completion checks below
         sudo apt-get install -y libbz2-dev zlib1g-dev python3-yaml zsh fish
 
-    - name: Configure and build
+    # A bare `make` has to come out at -O3. That is what a reader of
+    # README.md gets, and it is the one build nothing else here exercises:
+    # every other job pins CFLAGS/CXXFLAGS explicitly, so the default could
+    # drift unnoticed. Asking src/Makefile to echo the flags needs no build
+    # and cannot pass vacuously -- "make -n | grep" would, because -n prints
+    # nothing once the tree is up to date.
+    - name: Check the default optimization level
       run: |
-        ./autogen.sh
-        ./configure CFLAGS="-O2" CXXFLAGS="-O2"
+        make -C src --no-print-directory print-vs_CXXFLAGS
+        make -C src --no-print-directory print-vs_CFLAGS
+        make -C src --no-print-directory print-vs_CXXFLAGS | grep -q -- '-O3'
+        make -C src --no-print-directory print-vs_CFLAGS   | grep -q -- '-O3'
+
+    - name: Build
+      run: |
         make clean
-        make ARFLAGS="cr" -j$(nproc)
+        make -j$(nproc)
         bin/vsearch -v
 
     # Checks the completion spec against the option tables in src/cli.cc, so
@@ -44,7 +55,7 @@ jobs:
 
     - name: Test the library API
       run: |
-        make -C src libvsearch.a ARFLAGS="cr" -j$(nproc)
+        make -C src libvsearch.a -j$(nproc)
         make -C api_examples test
 
     - name: Run tests
@@ -68,12 +79,12 @@ jobs:
         sudo apt-get update
         sudo apt-get install -y libbz2-dev zlib1g-dev
 
+    # SANITIZE=1 adds -fsanitize=undefined,address -fno-omit-frame-pointer to
+    # both the compile and the link lines; CFLAGS/CXXFLAGS are appended after
+    # the flavour's own flags, so -O1 here overrides the default -O3.
     - name: Build libvsearch.a with AddressSanitizer + UBSan
       run: |
-        ./autogen.sh
-        ./configure CFLAGS="-fsanitize=address,undefined -O1 -g -fno-omit-frame-pointer" \
-                    CXXFLAGS="-fsanitize=address,undefined -O1 -g -fno-omit-frame-pointer"
-        make -C src libvsearch.a ARFLAGS="cr" -j$(nproc)
+        make -C src libvsearch.a SANITIZE=1 CFLAGS="-O1" CXXFLAGS="-O1" -j$(nproc)
 
     - name: Run the library API examples under the sanitizers
       run: |
@@ -82,19 +93,139 @@ jobs:
         make -C api_examples SANITIZE=1 test
 
 
-  cross-build:
+  # libc++ with its ABI v2 iterator layout, as Emscripten 6 ships it: there
+  # std::array's iterator is a class (std::__wrap_iter), not a raw pointer,
+  # so holding a std algorithm result in an `auto *` does not compile
+  # (issue #659). The macOS jobs use libc++ too, but with the default ABI,
+  # where that iterator is still a pointer: only this job sees the class.
+  linux-libcxx-abi2:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v6
+
+    - name: Install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y clang libc++-dev libc++abi-dev libbz2-dev zlib1g-dev
+
+    # The probe fails if the flags do not make std::array's iterator a class
+    # (a libc++ that ignores the macro would turn this job into a plain
+    # libc++ build that cannot catch issue #659).
+    - name: Check that the flags select the class iterator
+      run: |
+        printf '#include <array>\n#include <type_traits>\nstatic_assert(not std::is_pointer<std::array<int, 1>::iterator>::value, "std::array iterator is a pointer");\nauto main() -> int { return 0; }\n' | \
+          clang++ -std=c++11 -stdlib=libc++ -D_LIBCPP_ABI_USE_WRAP_ITER_IN_STD_ARRAY -x c++ -fsyntax-only -
+
+    - name: Build
+      run: |
+        make clean
+        make -j$(nproc) CXX=clang++ CXXFLAGS="-stdlib=libc++ -D_LIBCPP_ABI_USE_WRAP_ITER_IN_STD_ARRAY"
+        ldd bin/vsearch | grep -q 'libc++'
+        bin/vsearch -v
+
+    - name: Run tests
+      run: |
+        export PATH=$PWD/bin:$PATH
+        git clone --depth 1 --branch ${{ github.event_name == 'pull_request' && github.base_ref || github.ref_name }} https://github.com/frederic-mahe/vsearch-tests
+        cd vsearch-tests
+        bash ./run_all_tests.sh
+
+
+  linux-gcc-legacy:
+    # Guard the oldest supported compilers. Their images are long-EOL Debian
+    # releases -- jessie for GCC 4.9, wheezy for GCC 4.8 -- whose glibc (2.19
+    # and 2.13) predates the 2.28 that the Node.js runtime behind every
+    # JavaScript action needs, so a `container:` job could not so much as run
+    # actions/checkout. Driving the build with `docker run` from an ordinary
+    # runner keeps every action on the host and asks the container for nothing
+    # but a compiler: the images already ship zlib.h and bzlib.h, so no package
+    # is installed and the container needs no network (jessie and wheezy are
+    # served from archive.debian.org now, and getting apt-get to talk to it is
+    # a job in itself). pandoc is absent, so the manual is not built; that is
+    # expected. These images also guard the oldest supported GNU make -- 3.81
+    # on wheezy, 4.0 on jessie -- which matters now that make is the build
+    # system rather than autoconf's output.
+    #
+    # The test suite then runs on the host against the binary the container
+    # built -- a binary linked against glibc 2.19 runs on the runner's much
+    # newer one -- because rejecting new code is only half of what an old
+    # compiler can do to us. The other half is miscompiling it, and only
+    # running the tests catches that.
+    #
+    # run_legacy_gcc.sh is the local equivalent of this job.
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+
+    strategy:
+      fail-fast: false
+      matrix:
+        # "4.8.5", not "4.8", and the patch version is load-bearing. The
+        # floating gcc:4.8 tag was published as a Docker image manifest v2
+        # schema 1, a format Docker 29 refuses to pull by default and will
+        # drop entirely; the pull fails with exit 125 before the container
+        # ever starts. gcc:4.8.5 is the same image -- GCC 4.8.5, GNU make
+        # 3.81, Debian 7 wheezy -- published as schema 2. gcc:4.9 is already
+        # a v2 manifest list and needs no pin. Do not "tidy" this back.
+        gcc: [ "4.8.5", "4.9" ]
+        # ubuntu-latest moved to 26.04 in November 2026, and its Docker
+        # cannot unpack gcc:4.8.5: the pull fails with exit 125, "failed to
+        # extract layer ... content digest sha256:47994b92... not found",
+        # although the registry serves that blob. The image (a schema 1
+        # conversion) lists the same empty layer three times, the likely
+        # trigger. GCC 4.8.5 alone stays on 24.04; GCC 4.9 keeps the newest
+        # runner.
+        include:
+          - { gcc: "4.8.5", runner: ubuntu-24.04 }
+          - { gcc: "4.9",   runner: ubuntu-latest }
+
+    name: linux-gcc-legacy (GCC ${{ matrix.gcc }})
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v6
+
+    - name: Build with GCC ${{ matrix.gcc }}
+      run: |
+        docker run --rm -v "$PWD":/w -w /w gcc:${{ matrix.gcc }} bash -c '
+          set -e
+          g++ --version | head -1
+          make --version | head -1
+          make clean
+          make -j$(nproc)
+          bin/vsearch -v
+        '
+        # The container runs as root, so everything it just wrote is
+        # root-owned. Hand the workspace back before the host-side steps
+        # touch it.
+        sudo chown -R "$(id -u):$(id -g)" .
+
+    - name: Run tests
+      run: |
+        export PATH=$PWD/bin:$PATH
+        git clone --depth 1 --branch ${{ github.event_name == 'pull_request' && github.base_ref || github.ref_name }} https://github.com/frederic-mahe/vsearch-tests
+        cd vsearch-tests
+        bash ./run_all_tests.sh
+
+
+  cross-build:
+    runs-on: ${{ matrix.target.runner }}
     timeout-minutes: 20
 
     strategy:
       fail-fast: false
       matrix:
+        # ubuntu-latest moved to 26.04 in November 2026, and 26.04 no longer
+        # ships g++-mips64el-linux-gnuabi64 ("Unable to locate package"), so
+        # mips64el alone stays on 24.04. The release asset is not affected:
+        # release-binaries.yml builds it in debian:11.
         target:
-          - { name: windows-x86_64, host: x86_64-w64-mingw32,    pkgs: "mingw-w64 libz-mingw-w64-dev" }
-          - { name: linux-aarch64,  host: aarch64-linux-gnu,      pkgs: "g++-aarch64-linux-gnu libsimde-dev" }
-          - { name: linux-mips64el, host: mips64el-linux-gnuabi64, pkgs: "g++-mips64el-linux-gnuabi64 libsimde-dev" }
-          - { name: linux-ppc64le,  host: powerpc64le-linux-gnu,  pkgs: "g++-powerpc64le-linux-gnu libsimde-dev" }
-          - { name: linux-riscv64,  host: riscv64-linux-gnu,      pkgs: "g++-riscv64-linux-gnu libsimde-dev" }
+          - { name: linux-aarch64,  host: aarch64-linux-gnu,       runner: ubuntu-latest, pkgs: "g++-aarch64-linux-gnu libsimde-dev" }
+          - { name: linux-mips64el, host: mips64el-linux-gnuabi64, runner: ubuntu-24.04,  pkgs: "g++-mips64el-linux-gnuabi64 libsimde-dev" }
+          - { name: linux-ppc64le,  host: powerpc64le-linux-gnu,   runner: ubuntu-latest, pkgs: "g++-powerpc64le-linux-gnu libsimde-dev" }
+          - { name: linux-riscv64,  host: riscv64-linux-gnu,       runner: ubuntu-latest, pkgs: "g++-riscv64-linux-gnu libsimde-dev" }
 
     name: cross-build (${{ matrix.target.name }})
 
@@ -107,12 +238,77 @@ jobs:
         sudo apt-get update
         sudo apt-get install -y libbz2-dev zlib1g-dev ${{ matrix.target.pkgs }}
 
+    # Naming the compiler is the whole cross-compilation recipe: src/Makefile
+    # takes the target from `$(CXX) -dumpmachine` and derives CC, ar and
+    # ranlib from it.
     - name: Build for ${{ matrix.target.name }}
       run: |
-        ./autogen.sh
-        ./configure CFLAGS="-O2" CXXFLAGS="-O2" --host=${{ matrix.target.host }}
         make clean
-        make ARFLAGS="cr" -j$(nproc)
+        make CXX=${{ matrix.target.host }}-g++ -j$(nproc)
+
+    # vsearch has two C translation units, and make's built-in default for CC
+    # is the *host* compiler. Mixing its objects into a cross link is accepted
+    # silently by the linker, so assert that the whole tree is one target.
+    - name: Assert the build targets ${{ matrix.target.name }}
+      run: |
+        sh ci/check-object-formats.sh \
+          "src/build/$(${{ matrix.target.host }}-g++ -dumpmachine)-release" \
+          ${{ matrix.target.host }}-g++
+
+
+  cross-build-windows:
+    # Windows is built here the way release-binaries.yml builds it -- in
+    # debian:11, on the posix threading model -- instead of alongside the
+    # other cross targets above, because it is the one target whose release
+    # toolchain differs from the runner's in kind rather than in age.
+    # bullseye's mingw-w64 is GCC 10, whose win32 libstdc++ has no gthreads,
+    # so <thread>, <mutex> and <condition_variable> are empty headers there
+    # and the model a build picks decides whether it compiles at all.
+    #
+    # ubuntu-latest made that concrete: its default mingw-w64 moved from
+    # 13-posix to 13-win32, and because GCC 13 implements all three on native
+    # Win32 primitives the build kept passing -- on a compiler and a
+    # threading model no release has ever shipped. Pinning the job to the
+    # release container removes the question rather than tracking it.
+    #
+    # The other cross targets stay on the runner: they differ from the
+    # release only in compiler version, and that axis is already guarded,
+    # far below bullseye's GCC 10, by linux-gcc-legacy.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@v6
+
+    - name: Build for windows-x86_64
+      run: |
+        docker run --rm -v "$PWD":/w -w /w debian:11 bash -c '
+          set -eu
+          # bullseye is EOL: apt-get update still succeeds because the indices
+          # are served, but the bullseye-security pool is already 404. The
+          # image ships snapshot.debian.org lines commented out for exactly
+          # this case. Same dance, and the same reason, as release-binaries.yml.
+          sed -i "s|^# deb http://snapshot|deb http://snapshot|" /etc/apt/sources.list
+          sed -i "s|^deb http://deb.debian.org|# deb http://deb.debian.org|" /etc/apt/sources.list
+          apt-get -o Acquire::Check-Valid-Until=false update -qq
+          apt-get install -y -qq g++ make mingw-w64 libz-mingw-w64-dev
+          update-alternatives --set x86_64-w64-mingw32-gcc /usr/bin/x86_64-w64-mingw32-gcc-posix
+          update-alternatives --set x86_64-w64-mingw32-g++ /usr/bin/x86_64-w64-mingw32-g++-posix
+          x86_64-w64-mingw32-g++ -v 2>&1 | grep -E "Thread model|gcc version"
+          # Fail in two seconds with a readable message rather than three
+          # minutes into the build with two hundred lines of template noise.
+          x86_64-w64-mingw32-g++ -v 2>&1 | grep -q "Thread model: posix" || {
+            echo "::error::mingw-w64 is on the win32 threading model; C++11 <thread> is unavailable" >&2
+            exit 1
+          }
+          make clean
+          make CXX=x86_64-w64-mingw32-g++ -j$(nproc)
+          sh ci/check-object-formats.sh \
+            src/build/x86_64-w64-mingw32-release x86_64-w64-mingw32-g++
+        '
+        # The container runs as root; hand the workspace back.
+        sudo chown -R "$(id -u):$(id -g)" .
 
 
   macos-arm64:
@@ -123,15 +319,10 @@ jobs:
     - name: Checkout
       uses: actions/checkout@v6
 
-    - name: Install dependencies
-      uses: ./.github/actions/setup-macos-build-deps
-
-    - name: Configure and build
+    - name: Build
       run: |
-        ./autogen.sh
-        ./configure CFLAGS="-O2" CXXFLAGS="-O2"
         make clean
-        make ARFLAGS="cr" -j$(sysctl -n hw.ncpu)
+        make -j$(sysctl -n hw.ncpu)
         bin/vsearch -v
 
     - name: Run tests
@@ -150,15 +341,10 @@ jobs:
     - name: Checkout
       uses: actions/checkout@v6
 
-    - name: Install dependencies
-      uses: ./.github/actions/setup-macos-build-deps
-
-    - name: Configure and build
+    - name: Build
       run: |
-        ./autogen.sh
-        ./configure CFLAGS="-O2" CXXFLAGS="-O2"
         make clean
-        make ARFLAGS="cr" -j$(sysctl -n hw.ncpu)
+        make -j$(sysctl -n hw.ncpu)
         bin/vsearch -v
 
     - name: Run tests
@@ -199,14 +385,17 @@ jobs:
         usesh: true
         prepare: |
           pkg update -f
-          pkg install -y autoconf automake gmake bash git bzip2
+          pkg install -y gmake bash git bzip2
           pw useradd -n runner -m -s /usr/local/bin/bash
         run: |
+          # gmake, not make: the Makefiles use GNU make constructs and
+          # FreeBSD's make is BSD make. There is no g++ here either -- the
+          # base compiler is clang, installed as c++ and cc -- and
+          # src/Makefile falls back to it rather than failing on make's
+          # built-in default of g++.
           echo "========== Building vsearch =========="
-          ./autogen.sh
-          ./configure CFLAGS="-O2" CXXFLAGS="-O2"
           gmake clean
-          gmake ARFLAGS="cr" -j$(sysctl -n hw.ncpu)
+          gmake -j$(sysctl -n hw.ncpu)
           bin/vsearch -v
           echo "========== Build complete =========="
 
@@ -240,26 +429,37 @@ jobs:
           # first place). After ~30 s with no new output it dumps the test
           # process tree with each process's state and wait channel (wchan).
           #
-          # On FreeBSD the suite reaches its end but teardown stalls: <() is a
-          # real named FIFO there, so a negative test that fed vsearch an input
-          # via <() leaves the FIFO writer blocked in fifoow once vsearch
-          # rejects the options *before opening* the input (no reader ever
-          # appears). On Linux <() is a /dev/fd pipe, so this never happens. The
-          # watcher reaps ONLY those fifoow-blocked writers — a targeted kill by
-          # pid, never a broad `pkill -U runner`, which also kills the vmactions
-          # SSH shell (ssh exits 143) and skips copyback — which lets the suite
-          # process exit. Pass/fail is then decided purely by FAIL lines in
-          # test.log; the teardown stall is not a failure. A stall with no
-          # fifoow writers is treated as a genuine hang and fails.
+          # On FreeBSD <() is a real named FIFO (the packaged bash is built that
+          # way; mounting fdescfs does not change it), so a negative test that
+          # fed vsearch an input via <() leaves the FIFO writer blocked in
+          # fifoow once vsearch rejects the options *before opening* the input
+          # (no reader ever appears). On Linux <() is a /dev/fd pipe, so this
+          # never happens. These leftover writers are harmless to the suite,
+          # which exits normally, but they must not hold up the job:
+          #
+          # timeout -f (--foreground): without it, FreeBSD's timeout(1) makes
+          # itself the reaper of the suite's descendants and waits for all of
+          # them, so leftover fifoow writers keep it (and suite_pid) alive long
+          # after run_all_tests.sh has exited. With -f, it returns as soon as
+          # the suite does, and still stops the suite after suite_timeout.
+          #
+          # The watcher's reap is now only a fallback, for a test that blocks
+          # on a FIFO writer of its own: it kills ONLY fifoow-blocked writers
+          # — a targeted kill by pid, never a broad `pkill -U runner`, which
+          # also kills the vmactions SSH shell (ssh exits 143) and skips
+          # copyback. Pass/fail is decided by the SUMMARY line and the FAIL
+          # lines in test.log (see the block after the watcher). A stall with
+          # no fifoow writers is treated as a genuine hang and fails.
           echo "========== Running tests... =========="
           suite_timeout=720
           rm -f vsearch-tests/test.log
-          su -m runner -c "cd vsearch-tests && PATH=$PWD/bin:\$PATH timeout -k 30 ${suite_timeout} bash ./run_all_tests.sh > test.log 2>&1" </dev/null >/dev/null 2>&1 &
+          su -m runner -c "cd vsearch-tests && PATH=$PWD/bin:\$PATH timeout -f -k 30 ${suite_timeout} bash ./run_all_tests.sh > test.log 2>&1" </dev/null >/dev/null 2>&1 &
           suite_pid=$!
           last_sig=""
           stall=0
           reaped=0
           genuine_hang=0
+          abandoned=0
           while kill -0 "$suite_pid" 2>/dev/null; do
             sig=$(tail -n 20 vsearch-tests/test.log 2>/dev/null | grep -v '^[[:space:]]*$' | tail -n 1)
             if [ "$sig" != "$last_sig" ]; then
@@ -273,7 +473,8 @@ jobs:
                 ps -U runner -o pid,ppid,stat,wchan,command 2>/dev/null | head -n 30 | sed 's/^/    /'
                 # Reap ONLY the fifoow-blocked <() writers (see the note above):
                 # a targeted kill by pid, never a broad pkill. This lets the
-                # suite process unwind and exit; pass/fail comes from FAIL lines.
+                # suite process unwind and exit. If it does not, the suite was
+                # not in teardown and the log is partial -- see "abandoned".
                 fifoow_pids=$(ps -U runner -o pid,wchan 2>/dev/null | awk '$2 == "fifoow" { print $1 }')
                 if [ -n "$fifoow_pids" ]; then
                   echo "[$(date -u +%H:%M:%S)] reaping orphaned fifoow <() writers: $(echo $fifoow_pids | tr '\n' ' ')"
@@ -305,18 +506,42 @@ jobs:
           # runs used to lose their test.log artifact).
           if kill -0 "$suite_pid" 2>/dev/null; then
             echo "suite process still alive after reap; abandoning it to VM teardown."
+            abandoned=1
           else
             wait "$suite_pid" 2>/dev/null || true
           fi
           echo "========== Tests finished =========="
-          # Pass/fail = did any test report FAIL. The teardown stall is not a
-          # failure (all tests ran). A genuine hang (no fifoow writers) fails.
+          # Pass/fail = the suite ran to completion AND no test reported FAIL.
+          #
+          # "Ran to completion" has to be checked, not assumed. run_all_tests.sh
+          # prints exactly one SUMMARY line from an EXIT trap, so a run that
+          # finished always has one -- including a red run (SUMMARY: ABORTED)
+          # and a run whose *teardown* then stalls, which is why the stall is
+          # still not a failure. A run that is cut short mid-suite has neither a
+          # SUMMARY nor a FAIL line, and used to be reported GREEN on the FAIL
+          # check alone. That is not hypothetical: on 2026-09-21 a 30 s stall
+          # during orient made the watcher reap and break, the grace period
+          # expired on a suite that was still running, and the job passed on a
+          # two-thirds-complete log (6403 PASS, no SUMMARY) -- hiding a test
+          # that fails on FreeBSD and would equally have hidden a regression.
           echo "===== FAIL lines ====="
           if grep -E 'FAIL' vsearch-tests/test.log; then
             status=1
           else
             echo "(none)"
             status=0
+          fi
+          if ! grep -q 'SUMMARY: OK' vsearch-tests/test.log; then
+            echo "!!! The suite did not run to completion: no 'SUMMARY: OK' line."
+            echo "    last log line: $(tail -n 1 vsearch-tests/test.log 2>/dev/null)"
+            status=1
+          fi
+          if [ "$abandoned" -eq 1 ]; then
+            # The reap is meant to unblock a suite that has already finished its
+            # tests. If the suite is still alive after the grace period it was
+            # not in teardown, so whatever it had written is partial.
+            echo "!!! The suite was still running when it was abandoned after the reap."
+            status=1
           fi
           if [ "$genuine_hang" -eq 1 ]; then
             echo "!!! Genuine hang detected (stall with no fifoow writers)."

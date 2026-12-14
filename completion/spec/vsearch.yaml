@@ -98,6 +98,8 @@ commands:
   - --scramble
   # Searching
   - --search_exact
+  - --search_global
+  - --search_oligodb
   - --usearch_global
   # Shuffling / sorting
   - --shuffle
@@ -325,6 +327,14 @@ options:
     command: true
     arg: { type: file, ftype: fasta }
     desc: "queries for exact match search"
+  - name: --search_global
+    command: true
+    arg: { type: file, ftype: fasta }
+    desc: "queries for exhaustive global alignment search"
+  - name: --search_oligodb
+    command: true
+    arg: { type: file, ftype: fastx }
+    desc: "sequences to search for every occurrence of oligos"
   - name: --usearch_global
     command: true
     arg: { type: file, ftype: fasta }
@@ -435,6 +445,9 @@ options:
     desc: "'no' vote weight (8.0)"
 
   # -------------------- Parameters: clustering --------------------
+  - name: --cons_notruncate
+    arg: { type: flag }
+    desc: "terminal gaps do not vote in consensus"
   - name: --cons_truncate
     arg: { type: flag }
     hidden: true
@@ -444,7 +457,7 @@ options:
     desc: "reject if identity lower; accepted values 0-1.0"
   - name: --iddef
     arg: { type: int }
-    desc: "id definition, 0-4 = CD-HIT, all, int, MBL, BLAST (2)"
+    desc: "id definition, 0-5 = CD-HIT, all, int, MBL, BLAST, score (2)"
   - name: --qmask
     arg: { type: enum, values: mask_method }
     desc: "mask query/seqs (none, dust, soft; default dust)"
@@ -621,6 +634,9 @@ options:
   - name: --maxaccepts
     arg: { type: int }
     desc: "number of hits to accept and show per strand (1)"
+  - name: --maxclustersize
+    arg: { type: int }
+    desc: "skip larger clusters in clusters/centroids/MSA"
   - name: --maxdiffs
     arg: { type: int }
     desc: "reject if more substitutions or indels"
@@ -654,6 +670,9 @@ options:
   - name: --mid
     arg: { type: real }
     desc: "reject if percent identity lower, ignoring gaps"
+  - name: --minclustersize
+    arg: { type: int }
+    desc: "skip smaller clusters in clusters/centroids/MSA (1)"
   - name: --mincols
     arg: { type: int }
     desc: "reject if alignment length shorter"
@@ -682,6 +701,10 @@ options:
     arg: { type: string }
     hidden: true
     desc: "ignored"
+  - name: --query
+    arg: { type: string }
+    hidden: true
+    desc: "rejected: the query file is the search command's argument"
   - name: --query_cov
     arg: { type: real }
     desc: "reject if fraction of query seq. aligned lower"
@@ -1200,6 +1223,7 @@ command_options:
     - --clusterout_id
     - --clusterout_sort
     - --clusters
+    - --cons_notruncate
     - --cons_truncate
     - --consout
     - --fasta_width
@@ -1221,6 +1245,7 @@ command_options:
     - --match
     - --matched
     - --maxaccepts
+    - --maxclustersize
     - --maxdiffs
     - --maxgaps
     - --maxhits
@@ -1233,6 +1258,7 @@ command_options:
     - --maxsl
     - --maxsubs
     - --mid
+    - --minclustersize
     - --mincols
     - --minhsp
     - --minqt
@@ -1297,6 +1323,7 @@ command_options:
     - --clusterout_id
     - --clusterout_sort
     - --clusters
+    - --cons_notruncate
     - --cons_truncate
     - --consout
     - --fasta_width
@@ -1318,6 +1345,7 @@ command_options:
     - --match
     - --matched
     - --maxaccepts
+    - --maxclustersize
     - --maxdiffs
     - --maxgaps
     - --maxhits
@@ -1330,6 +1358,7 @@ command_options:
     - --maxsl
     - --maxsubs
     - --mid
+    - --minclustersize
     - --mincols
     - --minhsp
     - --minqt
@@ -1394,6 +1423,7 @@ command_options:
     - --clusterout_id
     - --clusterout_sort
     - --clusters
+    - --cons_notruncate
     - --cons_truncate
     - --consout
     - --fasta_width
@@ -1415,6 +1445,7 @@ command_options:
     - --match
     - --matched
     - --maxaccepts
+    - --maxclustersize
     - --maxdiffs
     - --maxgaps
     - --maxhits
@@ -1427,6 +1458,7 @@ command_options:
     - --maxsl
     - --maxsubs
     - --mid
+    - --minclustersize
     - --mincols
     - --minhsp
     - --minqt
@@ -1492,6 +1524,7 @@ command_options:
     - --clusterout_id
     - --clusterout_sort
     - --clusters
+    - --cons_notruncate
     - --cons_truncate
     - --consout
     - --fasta_width
@@ -1513,6 +1546,7 @@ command_options:
     - --match
     - --matched
     - --maxaccepts
+    - --maxclustersize
     - --maxdiffs
     - --maxgaps
     - --maxhits
@@ -1525,6 +1559,7 @@ command_options:
     - --maxsl
     - --maxsubs
     - --mid
+    - --minclustersize
     - --mincols
     - --minhsp
     - --minqt
@@ -1933,6 +1968,7 @@ command_options:
     - --sample
     - --sizein
     - --sizeout
+    - --tabbedout
     - --threads
     - --xee
     - --xlength
@@ -2443,6 +2479,124 @@ command_options:
     - --xee
     - --xlength
     - --xsize
+  --search_global:
+    - --alnout
+    - --band
+    - --biomout
+    - --blast6out
+    - --bzip2_decompress
+    - --db
+    - --dbmask
+    - --dbmatched
+    - --dbnotmatched
+    - --fasta_width
+    - --fastapairs
+    - --fulldp
+    - --gapext
+    - --gapopen
+    - --gzip_decompress
+    - --hardmask
+    - --hspw
+    - --id
+    - --iddef
+    - --idprefix
+    - --idsuffix
+    - --label_suffix
+    - --lca_cutoff
+    - --lcaout
+    - --leftjust
+    - --lengthout
+    - --log
+    - --match
+    - --matched
+    - --maxaccepts
+    - --maxdiffs
+    - --maxgaps
+    - --maxhits
+    - --maxid
+    - --maxqsize
+    - --maxqt
+    - --maxrejects
+    - --maxseqlength
+    - --maxsizeratio
+    - --maxsl
+    - --maxsubs
+    - --mid
+    - --mincols
+    - --minhsp
+    - --minqt
+    - --minseqlength
+    - --minsizeratio
+    - --minsl
+    - --mintsize
+    - --minwordmatches
+    - --mismatch
+    - --mothur_shared_out
+    - --n_mismatch
+    - --no_progress
+    - --notmatched
+    - --notrunclabels
+    - --otutabout
+    - --output_no_hits
+    - --pattern
+    - --qmask
+    - --qsegout
+    - --query_cov
+    - --quiet
+    - --relabel
+    - --relabel_keep
+    - --relabel_md5
+    - --relabel_self
+    - --relabel_sha1
+    - --rightjust
+    - --rowlen
+    - --samheader
+    - --samout
+    - --sample
+    - --self
+    - --selfid
+    - --sizein
+    - --sizeout
+    - --slots
+    - --strand
+    - --target_cov
+    - --threads
+    - --top_hits_only
+    - --tsegout
+    - --uc
+    - --uc_allhits
+    - --userfields
+    - --userout
+    - --weak_id
+    - --wordlength
+    - --xdrop_nw
+    - --xee
+    - --xlength
+    - --xsize
+
+  --search_oligodb:
+    - --alnout
+    - --blast6out
+    - --bzip2_decompress
+    - --db
+    - --gzip_decompress
+    - --hardmask
+    - --log
+    - --maxdiffs
+    - --maxgaps
+    - --n_mismatch
+    - --no_progress
+    - --notrunclabels
+    - --qmask
+    - --quiet
+    - --rowlen
+    - --sizein
+    - --strand
+    - --target_cov
+    - --threads
+    - --userfields
+    - --userout
+
   --sff_convert:
     - --fastq_asciiout
     - --fastq_qmaxout

@@ -63,6 +63,8 @@
 #include "parameters.hpp"  // parameters_resolve_derived, parameters_validate, validate_thread_count, QualityOrigin, fastq_output_offset, resolve_fastq_qmaxout
 #include "os/system.hpp"  // system_get_available_cores
 #include "core/buffer_headroom.hpp"  // buffer_headroom
+#include "core/chimera.hpp"  // abskew_minimum, abskew_default*, ChimeraMode, chimera_validate_parameters
+#include "core/identity_definition.hpp"  // IdentityDefinition
 #include "core/mask.hpp"  // Masking
 #include "utils/decimal_digits.hpp"  // decimal::Buffer, decimal::to_decimal
 #include "utils/print_view.hpp"  // fprint
@@ -71,6 +73,7 @@
 #include "utils/compare_strings_nocase.hpp"  // are_same_string
 #include "utils/fatal.hpp"  // fatal
 #include "utils/quality_encoding.hpp"  // sanger_ascii_offset
+#include "utils/sample_identifier.hpp"  // vsearch::sample_identifier
 #include "utils/warn.hpp"  // vsearch::warn
 #include <algorithm>  // std::count, std::any_of
 #include <array>
@@ -82,7 +85,7 @@
 #include <cstdio>  // fprintf, stderr, stdout
 #include <cstdlib>  // exit, EXIT_FAILURE
 #include <cstring>  // std::strlen
-#include <string>  // std::to_string
+#include <string>  // std::string, std::to_string
                     // option (no_argument, required_argument)
 #ifdef __NetBSD__
 /* Alters behavior, but NetBSD 7 does not have getopt_long_only() */
@@ -496,6 +499,23 @@ namespace {
   }
 
 
+  /* --fastq_ascii and --fastq_asciiout: an offset must be 33 or 64, which is
+     checked once all options are read (with its own message). The member is
+     an int, so an argument beyond the int range is stored as an offset that
+     check rejects, rather than wrapped into one it might accept
+     (4294967329 would otherwise wrap to 33). */
+  auto args_get_ascii_offset(char const * arg) -> int
+  {
+    static constexpr auto rejected_offset = 0;
+    auto const value = args_getlong(arg);
+    if ((value < std::numeric_limits<int>::min()) or (value > std::numeric_limits<int>::max()))
+      {
+        return rejected_offset;
+      }
+    return static_cast<int>(value);
+  }
+
+
   /* std::strtod, for the reasons given above args_getlong(). std::strtod
      parses "nan" and "inf" just as "%lf" did, so the isfinite() guard is still
      what rejects them; it also catches overflow, which strtod reports as
@@ -519,9 +539,13 @@ namespace {
   }
 
 
-  constexpr auto number_of_commands = std::size_t{52};
-  constexpr auto number_of_options = std::size_t{258};
-  constexpr auto max_number_of_options_per_command = std::size_t{100};
+  /* --search_oligodb's own defaults (see apply_command_defaults) */
+  constexpr auto default_oligo_maxdiffs = int64_t{2};
+  constexpr auto default_oligo_target_cov = 0.75;
+
+  constexpr auto number_of_commands = std::size_t{54};
+  constexpr auto number_of_options = std::size_t{264};
+  constexpr auto max_number_of_options_per_command = std::size_t{103};
 
   enum
     {
@@ -551,6 +575,7 @@ namespace {
       option_clusterout_id,
       option_clusterout_sort,
       option_clusters,
+      option_cons_notruncate,
       option_cons_truncate,
       option_consout,
       option_cut,
@@ -667,6 +692,7 @@ namespace {
       option_matched,
       option_max_unmasked_pct,
       option_maxaccepts,
+      option_maxclustersize,
       option_maxdiffs,
       option_maxgaps,
       option_maxhits,
@@ -682,6 +708,7 @@ namespace {
       option_maxuniquesize,
       option_mid,
       option_min_unmasked_pct,
+      option_minclustersize,
       option_mincols,
       option_mindiffs,
       option_mindiv,
@@ -712,6 +739,7 @@ namespace {
       option_profile,
       option_qmask,
       option_qsegout,
+      option_query,
       option_query_cov,
       option_quiet,
       option_randseed,
@@ -733,6 +761,8 @@ namespace {
       option_scramble,
       option_scramble_kmer,
       option_search_exact,
+      option_search_global,
+      option_search_oligodb,
       option_self,
       option_selfid,
       option_sff_clip,
@@ -830,6 +860,7 @@ namespace {
       {"clusterout_id",              false },
       {"clusterout_sort",            false },
       {"clusters",                   true },
+      {"cons_notruncate",            false },
       {"cons_truncate",              false },
       {"consout",                    true },
       {"cut",                        true },
@@ -946,6 +977,7 @@ namespace {
       {"matched",                    true },
       {"max_unmasked_pct",           true },
       {"maxaccepts",                 true },
+      {"maxclustersize",             true },
       {"maxdiffs",                   true },
       {"maxgaps",                    true },
       {"maxhits",                    true },
@@ -961,6 +993,7 @@ namespace {
       {"maxuniquesize",              true },
       {"mid",                        true },
       {"min_unmasked_pct",           true },
+      {"minclustersize",             true },
       {"mincols",                    true },
       {"mindiffs",                   true },
       {"mindiv",                     true },
@@ -991,6 +1024,7 @@ namespace {
       {"profile",                    true },
       {"qmask",                      true },
       {"qsegout",                    true },
+      {"query",                      true },
       {"query_cov",                  true },
       {"quiet",                      false },
       {"randseed",                   true },
@@ -1012,6 +1046,8 @@ namespace {
       {"scramble",                   true },
       {"scramble_kmer",              true },
       {"search_exact",               true },
+      {"search_global",              true },
+      {"search_oligodb",             true },
       {"self",                       false },
       {"selfid",                     false },
       {"sff_clip",                   false },
@@ -1232,6 +1268,7 @@ namespace {
         option_clusterout_id,
         option_clusterout_sort,
         option_clusters,
+        option_cons_notruncate,
         option_cons_truncate,
         option_consout,
         option_fasta_width,
@@ -1253,6 +1290,7 @@ namespace {
         option_match,
         option_matched,
         option_maxaccepts,
+        option_maxclustersize,
         option_maxdiffs,
         option_maxgaps,
         option_maxhits,
@@ -1265,6 +1303,7 @@ namespace {
         option_maxsl,
         option_maxsubs,
         option_mid,
+        option_minclustersize,
         option_mincols,
         option_minhsp,
         option_minqt,
@@ -1331,6 +1370,7 @@ namespace {
         option_clusterout_id,
         option_clusterout_sort,
         option_clusters,
+        option_cons_notruncate,
         option_cons_truncate,
         option_consout,
         option_fasta_width,
@@ -1352,6 +1392,7 @@ namespace {
         option_match,
         option_matched,
         option_maxaccepts,
+        option_maxclustersize,
         option_maxdiffs,
         option_maxgaps,
         option_maxhits,
@@ -1364,6 +1405,7 @@ namespace {
         option_maxsl,
         option_maxsubs,
         option_mid,
+        option_minclustersize,
         option_mincols,
         option_minhsp,
         option_minqt,
@@ -1430,6 +1472,7 @@ namespace {
         option_clusterout_id,
         option_clusterout_sort,
         option_clusters,
+        option_cons_notruncate,
         option_cons_truncate,
         option_consout,
         option_fasta_width,
@@ -1451,6 +1494,7 @@ namespace {
         option_match,
         option_matched,
         option_maxaccepts,
+        option_maxclustersize,
         option_maxdiffs,
         option_maxgaps,
         option_maxhits,
@@ -1463,6 +1507,7 @@ namespace {
         option_maxsl,
         option_maxsubs,
         option_mid,
+        option_minclustersize,
         option_mincols,
         option_minhsp,
         option_minqt,
@@ -1530,6 +1575,7 @@ namespace {
         option_clusterout_id,
         option_clusterout_sort,
         option_clusters,
+        option_cons_notruncate,
         option_cons_truncate,
         option_consout,
         option_fasta_width,
@@ -1551,6 +1597,7 @@ namespace {
         option_match,
         option_matched,
         option_maxaccepts,
+        option_maxclustersize,
         option_maxdiffs,
         option_maxgaps,
         option_maxhits,
@@ -1563,6 +1610,7 @@ namespace {
         option_maxsl,
         option_maxsubs,
         option_mid,
+        option_minclustersize,
         option_mincols,
         option_minhsp,
         option_minqt,
@@ -1997,6 +2045,7 @@ namespace {
         option_sample,
         option_sizein,
         option_sizeout,
+        option_tabbedout,
         option_threads,
         option_xee,
         option_xlength,
@@ -2553,6 +2602,140 @@ namespace {
         option_xsize,
         -1, },
 
+      /* --search_global is --usearch_global without the k-mer pre-filter, so
+         this row is that one with a different primary option. The options
+         that only steer the index it does not build -- --maxaccepts,
+         --maxrejects, --minwordmatches, --wordlength, --slots and --pattern
+         -- stay accepted rather than rejected, so that a command line moved
+         over from --usearch_global keeps working; the manual page lists them
+         as ignored. --qmask and --dbmask are NOT in that group: they are
+         inert for alignment while masking is soft, but --hardmask turns the
+         masked bases into N and then they change the alignment. */
+      { option_search_global,
+        option_alnout,
+        option_band,
+        option_biomout,
+        option_blast6out,
+        option_bzip2_decompress,
+        option_db,
+        option_dbmask,
+        option_dbmatched,
+        option_dbnotmatched,
+        option_fasta_width,
+        option_fastapairs,
+        option_fulldp,
+        option_gapext,
+        option_gapopen,
+        option_gzip_decompress,
+        option_hardmask,
+        option_hspw,
+        option_id,
+        option_iddef,
+        option_idprefix,
+        option_idsuffix,
+        option_label_suffix,
+        option_lca_cutoff,
+        option_lcaout,
+        option_leftjust,
+        option_lengthout,
+        option_log,
+        option_match,
+        option_matched,
+        option_maxaccepts,
+        option_maxdiffs,
+        option_maxgaps,
+        option_maxhits,
+        option_maxid,
+        option_maxqsize,
+        option_maxqt,
+        option_maxrejects,
+        option_maxseqlength,
+        option_maxsizeratio,
+        option_maxsl,
+        option_maxsubs,
+        option_mid,
+        option_mincols,
+        option_minhsp,
+        option_minqt,
+        option_minseqlength,
+        option_minsizeratio,
+        option_minsl,
+        option_mintsize,
+        option_minwordmatches,
+        option_mismatch,
+        option_mothur_shared_out,
+        option_n_mismatch,
+        option_no_progress,
+        option_notmatched,
+        option_notrunclabels,
+        option_otutabout,
+        option_output_no_hits,
+        option_pattern,
+        option_qmask,
+        option_qsegout,
+        option_query_cov,
+        option_quiet,
+        option_relabel,
+        option_relabel_keep,
+        option_relabel_md5,
+        option_relabel_self,
+        option_relabel_sha1,
+        option_rightjust,
+        option_rowlen,
+        option_samheader,
+        option_samout,
+        option_sample,
+        option_self,
+        option_selfid,
+        option_sizein,
+        option_sizeout,
+        option_slots,
+        option_strand,
+        option_target_cov,
+        option_threads,
+        option_top_hits_only,
+        option_tsegout,
+        option_uc,
+        option_uc_allhits,
+        option_userfields,
+        option_userout,
+        option_weak_id,
+        option_wordlength,
+        option_xdrop_nw,
+        option_xee,
+        option_xlength,
+        option_xsize,
+        -1, },
+
+      /* --search_oligodb reports every occurrence of every oligo, so it has
+         none of the options that select or order hits (--maxaccepts,
+         --maxhits, --top_hits_only, --id), and none of the per-query or
+         per-target outputs (--matched, --dbmatched, --otutabout...): what
+         it produces is a list of positions. */
+      { option_search_oligodb,
+        option_alnout,
+        option_blast6out,
+        option_bzip2_decompress,
+        option_db,
+        option_gzip_decompress,
+        option_hardmask,
+        option_log,
+        option_maxdiffs,
+        option_maxgaps,
+        option_n_mismatch,
+        option_no_progress,
+        option_notrunclabels,
+        option_qmask,
+        option_quiet,
+        option_rowlen,
+        option_sizein,
+        option_strand,
+        option_target_cov,
+        option_threads,
+        option_userfields,
+        option_userout,
+        -1, },
+
       { option_sff_convert,
         option_fastq_asciiout,
         option_fastq_qmaxout,
@@ -3068,6 +3251,8 @@ namespace {
       Command::rereplicate,       // option_rereplicate
       Command::scramble,          // option_scramble
       Command::search_exact,      // option_search_exact
+      Command::search_global,     // option_search_global
+      Command::search_oligodb,    // option_search_oligodb
       Command::sff_convert,       // option_sff_convert
       Command::shuffle,           // option_shuffle
       Command::sintax,            // option_sintax
@@ -3145,7 +3330,7 @@ namespace {
     count is not spelled out here: it follows from output_options above and
     from the command's own valid_options row.
   */
-  constexpr std::array<int, 13> commands_requiring_an_output =
+  constexpr std::array<int, 15> commands_requiring_an_output =
     {{
       option_allpairs_global,
       option_chimeras_denovo,
@@ -3155,6 +3340,8 @@ namespace {
       option_cluster_unoise,
       option_fastq_mergepairs,
       option_search_exact,
+      option_search_global,
+      option_search_oligodb,
       option_uchime2_denovo,
       option_uchime3_denovo,
       option_uchime_denovo,
@@ -3255,6 +3442,34 @@ namespace {
       }
   }
 
+  /* Recover the spelling the user actually typed for the option getopt has
+     just matched. getopt accepts any unambiguous abbreviation of a long option
+     name, so a command line can name an option vsearch never declared and
+     still run: --thread is taken for --threads. That is convenient, but it is
+     silent, and it is how --query was taken for --query_cov until --query was
+     given a declaration of its own (see case option_query below).
+
+     getopt has already consumed the option and, when it takes one, its
+     argument. For the separate form ("--name" "value") optarg is the next argv
+     entry, so the option itself is two back; for "--name=value" optarg points
+     inside the current entry, and for a flag optarg is null -- in both of
+     those the option is one back. getopt_long_only accepts a long option
+     written with one dash or two, hence the two-character test. */
+  auto typed_option_name(char * const * const argv) -> std::string
+  {
+    auto const offset = ((optarg != nullptr) and (optarg == argv[optind - 1])) ? 2 : 1;
+    assert(optind > offset);  // argv[0] is the program name, never an option
+    std::string name {argv[optind - offset]};
+    name.erase(0, name.compare(0, 2, "--") == 0 ? 2 : 1);
+    auto const equals = name.find('=');
+    if (equals != std::string::npos)
+      {
+        name.resize(equals);
+      }
+    return name;
+  }
+
+
   /* Parse the command line with getopt: set each recognised option's
      Parameters field, record which options were seen in the returned
      vector (indexed by the option_* enum), and terminate on an ambiguous
@@ -3275,6 +3490,19 @@ namespace {
           {
             options_selected[static_cast<size_t>(options_index)] = true;
           }
+
+        /* an option that was abbreviated rather than spelled out still names
+           exactly one option, so it is honoured; it is only reported */
+        {
+          auto const * const declared = long_options[static_cast<std::size_t>(options_index)].name;
+          auto const typed = typed_option_name(argv);
+          if (typed != declared)
+            {
+              vsearch::warn("Option --" + typed + " is an abbreviation of --"
+                            + declared + "; spell it out, as an abbreviation "
+                            "stops working when a new option makes it ambiguous");
+            }
+        }
 
         switch (options_index)
           {
@@ -3339,7 +3567,6 @@ namespace {
             break;
 
           case option_fulldp:
-            parameters.opt_fulldp = 1;
             vsearch::warn("Option --fulldp is ignored");
             break;
 
@@ -3386,7 +3613,7 @@ namespace {
             break;
 
           case option_self:
-            parameters.opt_self = 1;
+            parameters.opt_self = true;
             break;
 
           case option_blast6out:
@@ -3498,7 +3725,7 @@ namespace {
             break;
 
           case option_output_no_hits:
-            parameters.opt_output_no_hits = 1;
+            parameters.opt_output_no_hits = true;
             break;
 
           case option_maxhits:
@@ -3506,12 +3733,29 @@ namespace {
             break;
 
           case option_top_hits_only:
-            parameters.opt_top_hits_only = 1;
+            parameters.opt_top_hits_only = true;
             break;
 
           case option_fasta_width:
             parameters.opt_fasta_width = args_getlong(optarg);
             break;
+
+          /* --query is not a vsearch option: it is how usearch 5 named the
+             query file, which vsearch passes as the argument of the search
+             command itself. The name is declared in option_specs only so that
+             it stops being an abbreviation of another option: getopt accepts
+             any unambiguous prefix of a long option name, and "query_cov" was
+             the sole name beginning with "query", so --query silently meant
+             --query_cov and a query file reached args_getdouble() as the
+             anonymous "Illegal option argument". Declaring the name gives it an
+             exact match of its own, and this diagnostic. It belongs to no
+             valid_options row, and the fatal below fires during parsing, so no
+             command can ever accept it. */
+          case option_query:
+            fatal("--query is not a vsearch option: the query file is the "
+                  "argument of the search command itself, as in "
+                  "'--usearch_global queries.fasta'. To bound the fraction of "
+                  "the query covered by the alignment, spell out --query_cov");
 
           case option_query_cov:
             parameters.opt_query_cov = args_getdouble(optarg);
@@ -3562,15 +3806,15 @@ namespace {
             break;
 
           case option_leftjust:
-            parameters.opt_leftjust = 1;
+            parameters.opt_leftjust = true;
             break;
 
           case option_rightjust:
-            parameters.opt_rightjust = 1;
+            parameters.opt_rightjust = true;
             break;
 
           case option_selfid:
-            parameters.opt_selfid = 1;
+            parameters.opt_selfid = true;
             break;
 
           case option_maxid:
@@ -3728,9 +3972,13 @@ namespace {
             parameters.opt_consout = optarg;
             break;
 
+          case option_cons_notruncate:
+            parameters.opt_cons_notruncate = true;
+            break;
+
           case option_cons_truncate:
             vsearch::warn("Option --cons_truncate is ignored");
-            parameters.opt_cons_truncate = 1;
+            parameters.opt_cons_truncate = true;
             break;
 
           case option_msaout:
@@ -3738,7 +3986,7 @@ namespace {
             break;
 
           case option_usersort:
-            parameters.opt_usersort = 1;
+            parameters.opt_usersort = true;
             break;
 
           case option_xn:
@@ -3746,17 +3994,27 @@ namespace {
             break;
 
           case option_iddef:
-            parameters.opt_iddef = args_getlong(optarg);
+            parameters.opt_iddef = static_cast<IdentityDefinition>(args_getlong(optarg));
             break;
 
           case option_slots:
             vsearch::warn("Option --slots is ignored");
-            parameters.opt_slots = static_cast<int>(args_getlong(optarg));
+            /* the value is not stored, but a non-numeric argument is still
+               rejected, as it always was */
+            static_cast<void>(args_getlong(optarg));
             break;
 
           case option_pattern:
             vsearch::warn("Option --pattern is ignored");
             parameters.opt_pattern = optarg;
+            break;
+
+          case option_maxclustersize:
+            parameters.opt_maxclustersize = args_getlong(optarg);
+            break;
+
+          case option_minclustersize:
+            parameters.opt_minclustersize = args_getlong(optarg);
             break;
 
           case option_maxuniquesize:
@@ -3808,7 +4066,7 @@ namespace {
             break;
 
           case option_uchimeout5:
-            parameters.opt_uchimeout5 = 1;
+            parameters.opt_uchimeout5 = true;
             break;
 
           case option_alignwidth:
@@ -3820,7 +4078,7 @@ namespace {
             break;
 
           case option_acceptall:
-            parameters.opt_acceptall = 1;
+            parameters.opt_acceptall = true;
             break;
 
           case option_allow_fewer:
@@ -3968,7 +4226,7 @@ namespace {
             break;
 
           case option_fastq_ascii:
-            parameters.opt_fastq_ascii = args_getlong(optarg);
+            parameters.opt_fastq_ascii = args_get_ascii_offset(optarg);
             break;
 
           case option_fastq_qmin:
@@ -4031,6 +4289,14 @@ namespace {
             parameters.input_filename = optarg;
             break;
 
+          case option_search_global:
+            parameters.input_filename = optarg;
+            break;
+
+          case option_search_oligodb:
+            parameters.input_filename = optarg;
+            break;
+
           case option_fastx_mask:
             parameters.input_filename = optarg;
             break;
@@ -4048,7 +4314,7 @@ namespace {
             break;
 
           case option_fastq_asciiout:
-            parameters.opt_fastq_asciiout = args_getlong(optarg);
+            parameters.opt_fastq_asciiout = args_get_ascii_offset(optarg);
             break;
 
           case option_fastq_qminout:
@@ -4592,6 +4858,9 @@ namespace {
     switch (command)
       {
       case Command::allpairs_global:
+      /* the four denovo chimera commands run in batches that reproduce their
+         single-threaded result (chimera_denovo_batches in core/chimera.cpp) */
+      case Command::chimeras_denovo:
       case Command::cluster_fast:
       case Command::cluster_size:
       case Command::cluster_smallmem:
@@ -4607,7 +4876,12 @@ namespace {
       case Command::makeudb_usearch:
       case Command::maskfasta:
       case Command::search_exact:
+      case Command::search_global:
+      case Command::search_oligodb:
       case Command::sintax:
+      case Command::uchime2_denovo:
+      case Command::uchime3_denovo:
+      case Command::uchime_denovo:
       case Command::uchime_ref:
       case Command::usearch_global:
         return true;
@@ -4629,6 +4903,28 @@ namespace {
         return true;
       default:
         return false;
+      }
+  }
+
+
+  /* the detection algorithm a chimera command runs (see commands/uchime*.cpp
+     and commands/chimeras_denovo.cpp) */
+  auto chimera_mode(Command const command) -> ChimeraMode
+  {
+    assert(is_chimera_command(command));
+    switch (command)
+      {
+      case Command::uchime_ref:
+        return ChimeraMode::uchime_ref;
+      case Command::uchime_denovo:
+        return ChimeraMode::uchime_denovo;
+      case Command::uchime2_denovo:
+        return ChimeraMode::uchime2_denovo;
+      case Command::uchime3_denovo:
+        return ChimeraMode::uchime3_denovo;
+      case Command::chimeras_denovo:
+      default:
+        return ChimeraMode::chimeras_denovo;
       }
   }
 
@@ -5000,6 +5296,11 @@ namespace {
         fatal("Specify either --gzip_decompress or --bzip2_decompress, not both");
       }
 
+    if (parameters.opt_cons_notruncate and parameters.opt_cons_truncate)
+      {
+        fatal("Specify either --cons_truncate or --cons_notruncate, not both");
+      }
+
     /* --db and the query both map "-" to a duplicate of standard input, so
        giving "-" to both makes the two readers race over the same stream and
        silently return no hits. Reject that ambiguous spelling; feed one of
@@ -5048,6 +5349,38 @@ namespace {
       {
         vsearch::warn("--minuniquesize is larger than --maxuniquesize: "
                       "no sequence will satisfy the abundance filter");
+      }
+
+    if (parameters.opt_minclustersize < 1)
+      {
+        fatal("The argument to minclustersize must be at least 1");
+      }
+
+    if (parameters.opt_maxclustersize < 1)
+      {
+        fatal("The argument to maxclustersize must be at least 1");
+      }
+
+    /* Same as the minuniquesize/maxuniquesize warning above: an inverted
+       range selects no cluster for the filtered outputs (issue #263). */
+    if (parameters.opt_minclustersize > parameters.opt_maxclustersize)
+      {
+        vsearch::warn("--minclustersize is larger than --maxclustersize: "
+                      "no cluster will satisfy the cluster size filter");
+      }
+
+    /* the cluster size filter only acts on outputs written once clusters
+       are complete (issue #263); without any of them it does nothing */
+    auto const has_cluster_size_filter =
+      options_selected[option_minclustersize] or options_selected[option_maxclustersize];
+    auto const has_filtered_output =
+      (parameters.opt_clusters != nullptr) or (parameters.opt_centroids != nullptr) or
+      (parameters.opt_consout != nullptr) or (parameters.opt_msaout != nullptr) or
+      (parameters.opt_profile != nullptr);
+    if (has_cluster_size_filter and not has_filtered_output)
+      {
+        vsearch::warn("--minclustersize and --maxclustersize have no effect without "
+                      "--clusters, --centroids, --consout, --msaout or --profile");
       }
 
     if (parameters.opt_maxsize < 1)
@@ -5123,6 +5456,66 @@ namespace {
       }
   }
 
+
+  /* The one argument of --relabel that is not a literal prefix: '@' asks for
+     the sample identifier derived from the input file name (usearch
+     compatibility, torognes/vsearch#202). Only the whole argument counts --
+     "@x", "x@" and "@@" stay literal, as they do in usearch. */
+  constexpr char const * relabel_at_argument = "@";
+
+  /* Resolve '@' into that identifier, once. The header printer runs for every
+     record written, so deriving it there would rebuild a std::string per
+     record.
+
+     Runs after validate_option_values(), which is what lets its "Specify only
+     one of --relabel, --relabel_self, ..." check reject --relabel @
+     --relabel_md5 while knowing nothing about '@': at that point the option is
+     still spelled in opt_relabel. Clearing opt_relabel here afterwards leaves
+     exactly one of the five relabel modes selected, which is the invariant
+     every consumer switches on. */
+  auto resolve_relabel_at(struct Parameters & parameters) -> void
+  {
+    if ((parameters.opt_relabel == nullptr) or
+        (std::strcmp(parameters.opt_relabel, relabel_at_argument) != 0))
+      {
+        return;
+      }
+
+    /* No command means no input file name. The missing-command error is the
+       one the user needs; a complaint about --relabel would bury it. */
+    if (parameters.input_filename == nullptr)
+      {
+        return;
+      }
+
+    /* Standard input has no name to derive from, and is the one case that
+       errors: '>-.1' is a header nobody asked for, and a refusal can be
+       relaxed later where a silent fallback could not be tightened. The other
+       stream spellings -- /dev/stdin, the /dev/fd/N of a process
+       substitution, a named pipe -- do have names, and a named pipe called
+       'runA_1.fifo' is exactly the case whose name should be used, so they
+       are treated as the ordinary paths they are. */
+    if (std::strcmp(parameters.input_filename, "-") == 0)
+      {
+        fatal("--relabel @ requires a file name; standard input ('-') has none");
+      }
+
+    parameters.opt_relabel_sample = vsearch::sample_identifier(parameters.input_filename);
+    parameters.opt_relabel_at = true;
+    parameters.opt_relabel = nullptr;
+
+    /* A name starting with '_' or '.' derives nothing. usearch allows that
+       silently and writes '>.1'; vsearch writes the same record and says why,
+       as --sample already does when its own argument truncates to nothing. */
+    if (parameters.opt_relabel_sample.empty())
+      {
+        vsearch::warn(std::string {"--relabel @ derived an empty sample identifier from '"} +
+                      parameters.input_filename +
+                      "': labels will be '.1', '.2', ...");
+      }
+  }
+
+
   /* Apply the generic sentinel fixups and the command-specific defaults
      (minsize, abskew, minseqlength, sintax label handling). */
   auto apply_command_defaults(std::vector<bool> const & options_selected,
@@ -5161,15 +5554,15 @@ namespace {
       {
         if (command == Command::chimeras_denovo)
           {
-            parameters.opt_abskew = 1.0;
+            parameters.opt_abskew = abskew_default_chimeras_denovo;
           }
         else if (command == Command::uchime3_denovo)
           {
-            parameters.opt_abskew = 16.0;
+            parameters.opt_abskew = abskew_default_uchime3;
           }
         else
           {
-            parameters.opt_abskew = 2.0;
+            parameters.opt_abskew = abskew_default;
           }
       }
 
@@ -5210,6 +5603,35 @@ namespace {
         parameters.opt_uc_allhits = true;
       }
 
+    /* --search_oligodb looks for every occurrence of short oligos: on both
+       strands, without masking (a primer site may well be low-complexity),
+       within usearch's default of two differences, and reporting occurrences
+       truncated by a read end as long as three quarters of the oligo lie
+       inside the read: at one half, random partial matches at read ends
+       outnumbered the real truncated barcodes seven to one on a nanopore
+       run (1.7 M reads, 96 barcodes of 24 nt, --maxdiffs 3, 2026-09-29:
+       2,456,380 against 340,343), and at three quarters they are 1,181
+       against 38,879. */
+    if (command == Command::search_oligodb)
+      {
+        if (not options_selected[option_strand])
+          {
+            parameters.opt_strand = true;
+          }
+        if (not options_selected[option_qmask])
+          {
+            parameters.opt_qmask = Masking::none;
+          }
+        if (not options_selected[option_maxdiffs])
+          {
+            parameters.opt_maxdiffs = default_oligo_maxdiffs;
+          }
+        if (not options_selected[option_target_cov])
+          {
+            parameters.opt_target_cov = default_oligo_target_cov;
+          }
+      }
+
     if (command == Command::rereplicate)
       {
         parameters.opt_xsize = true;
@@ -5247,38 +5669,12 @@ namespace {
         fatal("Database filename not specified with --db");
       }
 
-    if (parameters.opt_abskew < 1.0)
+    if (parameters.opt_abskew < abskew_minimum)
       {
         fatal("Argument to --abskew must be >= 1.0");
       }
 
-    if (parameters.opt_xn <= 1.0)
-      {
-        fatal("Argument to --xn must be > 1");
-      }
-
-    if (parameters.opt_dn <= 0.0)
-      {
-        fatal("Argument to --dn must be > 0");
-      }
-
-    if ((command != Command::uchime2_denovo) and (command != Command::uchime3_denovo))
-      {
-        if (parameters.opt_mindiffs <= 0)
-          {
-            fatal("Argument to --mindiffs must be > 0");
-          }
-
-        if (parameters.opt_mindiv <= 0.0)
-          {
-            fatal("Argument to --mindiv must be > 0");
-          }
-
-        if (parameters.opt_minh <= 0.0)
-          {
-            fatal("Argument to --minh must be > 0");
-          }
-      }
+    chimera_validate_parameters(parameters, chimera_mode(command));
   }
 
 
@@ -5325,8 +5721,9 @@ namespace {
   auto validate_command_requirements(Command const command,
                                      struct Parameters const & parameters) -> void
   {
+    auto const is_identity_in_range = (parameters.opt_id >= 0.0) and (parameters.opt_id <= 1.0);
     if ((command == Command::allpairs_global) and
-        (not ((parameters.opt_acceptall != 0) or ((parameters.opt_id >= 0.0) and (parameters.opt_id <= 1.0)))))
+        (not parameters.opt_acceptall) and (not is_identity_in_range))
       {
         fatal("Specify either --acceptall or --id with an identity from 0.0 to 1.0");
       }
@@ -5344,9 +5741,29 @@ namespace {
           }
       }
 
+    /* the same two requirements as --usearch_global: the pre-filter is what
+       differs between the two commands, not what they need to run */
+    if (command == Command::search_global)
+      {
+        if (parameters.opt_db == nullptr)
+          {
+            fatal("Database filename not specified with --db");
+          }
+
+        if ((parameters.opt_id < 0.0) or (parameters.opt_id > 1.0))
+          {
+            fatal("Identity between 0.0 and 1.0 must be specified with --id");
+          }
+      }
+
     if ((command == Command::search_exact) and (parameters.opt_db == nullptr))
       {
         fatal("Database filename not specified with --db");
+      }
+
+    if ((command == Command::search_oligodb) and (parameters.opt_db == nullptr))
+      {
+        fatal("Oligo database filename not specified with --db");
       }
 
     if (command == Command::fastx_subsample)
@@ -5417,8 +5834,7 @@ namespace {
              The default value is std::numeric_limits<long>::min(), meaning
              "no truncation"; skip the range check in that case so the default
              is preserved. */
-          static constexpr auto long_min = std::numeric_limits<long>::min();
-          if ((parameters.opt_fastq_truncqual != long_min) and
+          if ((parameters.opt_fastq_truncqual != fastq_truncqual_unset) and
               ((parameters.opt_fastq_truncqual < 0) or (parameters.opt_fastq_truncqual > 93))) {
             fatal("Argument to --fastq_truncqual must be in range 0..93");
           }
@@ -5472,6 +5888,8 @@ auto args_init(int const argc, char ** argv, struct Parameters & parameters) -> 
   resolve_quality_bound_defaults(options_selected, command, parameters);
 
   validate_option_values(options_selected, command, parameters);
+
+  resolve_relabel_at(parameters);
 
   apply_command_defaults(options_selected, command, parameters);
 

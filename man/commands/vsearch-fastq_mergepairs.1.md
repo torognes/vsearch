@@ -1,4 +1,4 @@
-% vsearch-fastq_mergepairs(1) version 2.32.0 | vsearch manual
+% vsearch-fastq_mergepairs(1) version 2.33.0 | vsearch manual
 % Torbjørn Rognes, Tomás Flouri, and Frédéric Mahé
 #(./fragments/date.md)
 
@@ -45,17 +45,24 @@ unclamped posterior. The merged scores are written with the *input*
 offset, `--fastq_ascii`: this is the only command whose output encoding
 tracks its input encoding, and it does not accept `--fastq_asciiout`.
 
-Staggered pairs — where the 3' end of the reverse read extends past the 5'
-end of the forward read — are discarded by default. Use
-`--fastq_allowmergestagger` to allow them; the overhanging portions of
-both reads are excluded from the merged sequence, which then covers the
-overlap only.
+Staggered pairs — where the 3' end of one read extends past the 5' end of
+the other — are discarded by default. Use `--fastq_allowmergestagger` to
+allow them; the overhanging portions of both reads are excluded from the
+merged sequence, which then covers the overlap only.
 
 Reads can be pre-filtered with `--fastq_truncqual`, `--fastq_minlen`,
 `--fastq_maxlen` (the length bounds apply after truncation), and
 `--fastq_maxns`; the expected-error filter `--fastq_maxee` applies to
 the *merged* sequence. Bounds on the merged sequence length are set
 with `--fastq_minmergelen` and `--fastq_maxmergelen`.
+
+This command is multi-threaded; its outputs, and the order of their
+entries, are the same whatever the number of threads. Reading the two
+input files, rather than merging, limits its speed at high thread
+counts: with `--threads` 5 or more (3 or more when an input file is
+compressed), one of the threads therefore parses the reverse reads, at
+the same time as the forward reads. The command never runs more
+threads than `--threads`.
 
 To illustrate a merge with a 6-base overlap:
 
@@ -104,7 +111,7 @@ controllable:
   the overlap region.
 
 
-# ALGORITHM
+## Algorithm
 
 Merging happens in three stages: candidate overlaps are located with
 shared words, each candidate is scored by an ungapped alignment whose
@@ -167,8 +174,8 @@ the score-drop rule.
 At least one output option is required: one of the merged-read
 outputs below, one of the not-merged outputs
 (`--fastaout_notmerged_fwd`, `--fastaout_notmerged_rev`,
-`--fastqout_notmerged_fwd`, `--fastqout_notmerged_rev`), or
-`--eetabbedout` (see the following sections).
+`--fastqout_notmerged_fwd`, `--fastqout_notmerged_rev`),
+`--eetabbedout`, or `--tabbedout` (see the following sections).
 
 #(./fragments/option_fastaout_mergepairs.md)
 
@@ -259,6 +266,8 @@ outputs below, one of the not-merged outputs
 #(./fragments/option_sizein.md)
 
 #(./fragments/option_sizeout.md)
+
+#(./fragments/option_tabbedout_mergepairs.md)
 
 #(./fragments/option_threads.md)
 

@@ -1,4 +1,4 @@
-% vsearch-fasta(5) version 2.32.0 | vsearch file formats
+% vsearch-fasta(5) version 2.33.0 | vsearch file formats
 % Torbjørn Rognes, Tomás Flouri, and Frédéric Mahé
 #(../commands/fragments/date.md)
 
@@ -16,6 +16,15 @@ In fasta files, each entry consists of a *header* line and one or more
 >label [description]
 ACGTURYSWKMDBHVN...
 ```
+
+Lines starting with ';' are comments and are skipped, before the
+first entry and inside entries (the comment lines of the original
+FASTA format, used for instance by FAIR-bioHeaders to store file-level
+metadata). Blank lines mixed in with the comment lines before the
+first entry are skipped too, but the file must not start with a blank
+line. A ';' that does not start a line is not a comment. FASTQ files
+have no comment lines (a quality line may start with ';'), and a FASTQ
+file preceded by comment lines is rejected.
 
 ## Header
 
