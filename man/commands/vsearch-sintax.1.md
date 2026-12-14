@@ -27,7 +27,13 @@ best-matching database sequence shares at least 2 of the drawn k-mers with
 the query; the taxonomy of that sequence is then recorded. A query is
 classified when at least half of the 100 replicates counted; the frequency
 of agreement at each taxonomic rank, divided by the number of counted
-replicates, is reported as a bootstrap confidence value. Unclassified
+replicates, is reported as a bootstrap confidence value. Ranks are decided
+from the highest down: at each rank, the replicates whose taxon is not the
+most frequent one are no longer counted at the lower ranks, so confidence
+values never increase from one rank to the next. Each value is a share of
+all counted replicates, as in the SINTAX paper, not a product of the values
+of the higher ranks: usearch 12 multiplies them, so the two tools report
+different confidence values on the same data. Unclassified
 queries produce an output line with empty taxonomy, strand and cutoff
 columns. Use `--sintax_cutoff` to filter ranks below a confidence
 threshold.
