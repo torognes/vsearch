@@ -286,6 +286,10 @@ auto fasta_next(fastx_handle input_handle,
 
   // the header loop above consumed a full LF-terminated line
   bool previous_line_complete = true;
+  /* a line starting with ';' is a comment (the comment lines of the
+     original FASTA format), skipped like the ones before the first record
+     (fastx_skip_leading_comments()); it may span several fragments */
+  auto in_comment_line = false;
   while (true)
     {
       /* get more data, if necessary */
@@ -297,14 +301,28 @@ auto fasta_next(fastx_handle input_handle,
           break;
         }
 
-      /* end if new sequence starts */
-      if (previous_line_complete and (input_handle->file_buffer.peek() == '>'))
+      if (previous_line_complete)
         {
-          break;
+          auto const first = input_handle->file_buffer.peek();
+          /* end if new sequence starts */
+          if (first == '>')
+            {
+              break;
+            }
+          in_comment_line = (first == ';');
         }
 
       auto const fragment = scan_line_fragment(input_handle);
-      input_handle->sequence_buffer.extend(fragment.view);
+      if (not in_comment_line)
+        {
+          input_handle->sequence_buffer.extend(fragment.view);
+        }
+      else if (fragment.has_newline)
+        {
+          /* keep the comment's line feed only: fasta_filter_sequence()
+             counts it, so later line numbers stay right */
+          input_handle->sequence_buffer.extend(fragment.view.last(1));
+        }
       consume_fragment(input_handle, fragment);
       previous_line_complete = fragment.has_newline;
     }
