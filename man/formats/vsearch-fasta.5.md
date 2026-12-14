@@ -17,6 +17,14 @@ In fasta files, each entry consists of a *header* line and one or more
 ACGTURYSWKMDBHVN...
 ```
 
+Lines starting with ';' before the first entry are comments and are
+skipped (the comment lines of the original FASTA format, used for
+instance by FAIR-bioHeaders to store file-level metadata). Blank lines
+mixed in with these comment lines are skipped too, but the file must
+not start with a blank line. After the first header, lines starting
+with ';' are not comments. A FASTQ file cannot start with comment
+lines.
+
 ## Header
 
 The *header* is the line starting with '>'. The *label* is the string
