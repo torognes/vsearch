@@ -511,12 +511,16 @@ De novo mode is inherently sequential (single-threaded).
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `opt_wordlength` | `int64_t` | 8 | K-mer length. Set before opening the `VsearchSession`. |
-| `opt_minh` | `double` | 0.28 | Minimum h-score for chimera classification. |
-| `opt_xn` | `double` | 8.0 | Weight of no votes. |
-| `opt_dn` | `double` | 1.4 | Pseudo-count prior for votes. |
-| `opt_mindiv` | `double` | 0.8 | Minimum divergence. |
-| `opt_mindiffs` | `int64_t` | 3 | Minimum differences from parents. |
+| `opt_minh` | `double` | 0.28 | Minimum h-score for chimera classification. Must be > 0, except in `ChimeraMode::uchime2_denovo` and `ChimeraMode::uchime3_denovo`, which do not read it. |
+| `opt_xn` | `double` | 8.0 | Weight of no votes. Must be > 1. |
+| `opt_dn` | `double` | 1.4 | Pseudo-count prior for votes. Must be > 0. |
+| `opt_mindiv` | `double` | 0.8 | Minimum divergence. Must be > 0, except in `ChimeraMode::uchime2_denovo` and `ChimeraMode::uchime3_denovo`, which do not read it. |
+| `opt_mindiffs` | `int` | 3 | Minimum differences from parents. Must be > 0, except in `ChimeraMode::uchime2_denovo` and `ChimeraMode::uchime3_denovo`, which do not read it. |
 | `opt_abskew` | `double` | unset | Abundance skew (de novo mode). Unset (below 1.0): the default of the matching command, 2.0 (16.0 for `ChimeraMode::uchime3_denovo`, 1.0 for `ChimeraMode::chimeras_denovo`). |
+
+An out-of-range value is fatal (a `VsearchError` in a session) when
+`chimera_detect_init()`, `chimera_detect_thread_init()` or
+`chimera_detect_batch()` starts, with the command line's message.
 
 ### Functions
 
