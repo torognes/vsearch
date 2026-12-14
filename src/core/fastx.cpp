@@ -147,7 +147,7 @@ auto has_lone_carriage_return(View<char> const fragment, bool & pending_cr) -> b
           pending_cr = true;  // decided by the next fragment
           return false;
         }
-      if (carriage_return[1] != '\n')
+      if (*std::next(carriage_return) != '\n')
         {
           return true;
         }
@@ -155,6 +155,38 @@ auto has_lone_carriage_return(View<char> const fragment, bool & pending_cr) -> b
       remaining -= offset;
     }
   return false;
+}
+
+
+enum struct Comment_line_end : unsigned char { newline, end_of_input, lone_carriage_return };
+
+/* Consume one comment line, up to and including its line feed, refilling
+   the buffer as needed. A lone CR in it means the file does not use LF or
+   CRLF line ends (classic Mac OS files end lines with CR alone), so the
+   line ends are not trusted: the caller rejects the input rather than read
+   it as one long comment and take it as empty. */
+auto skip_comment_line(fastx_handle input_handle) -> Comment_line_end
+{
+  auto pending_cr = false;
+  while (true)
+    {
+      auto const fragment = scan_line_fragment(input_handle);
+      if (has_lone_carriage_return(fragment.view, pending_cr))
+        {
+          return Comment_line_end::lone_carriage_return;
+        }
+      consume_fragment(input_handle, fragment);
+      if (fragment.has_newline)
+        {
+          return Comment_line_end::newline;
+        }
+      if (fastx_file_fill_buffer(input_handle) == 0)
+        {
+          /* comment line ends the input, unless its last byte is a lone CR */
+          return pending_cr ? Comment_line_end::lone_carriage_return
+            : Comment_line_end::end_of_input;
+        }
+    }
 }
 }  // anonymous namespace
 
@@ -404,77 +436,59 @@ auto fastx_filter_header(fastx_handle input_handle, HeaderTruncation const trunc
    the first record are affected: once a header has been read, a ';' line
    is sequence data, as before.
 
-   Returns false if a lone carriage return (one not followed by a line
-   feed) was found, in a comment line or in place of a blank line; the
-   caller then rejects the input, as it did before comments were skipped. On success, the number of unread bytes left in the buffer (0 at
-   end of input) is stored in 'rest' and the number of lines skipped is
-   added to 'lines_skipped'. */
-auto fastx_skip_leading_comments(fastx_handle input_handle,
-                                 uint64_t & rest,
-                                 uint64_t & lines_skipped) -> bool
+   Returns valid = false if a lone carriage return (one not followed by a
+   line feed) was found, in a comment line or in place of a blank line;
+   the caller then rejects the input, as it did before comments were
+   skipped. See Leading_lines (fastx.hpp) for the other fields. */
+auto fastx_skip_leading_comments(fastx_handle input_handle) -> Leading_lines
 {
-  rest = fastx_file_fill_buffer(input_handle);
-  while (rest > 0)
+  auto result = Leading_lines{true, fastx_file_fill_buffer(input_handle), 0};
+  while (result.rest > 0)
     {
       auto const first = input_handle->file_buffer.peek();
+      /* blank lines are skipped only after a comment line */
+      auto const in_comment_block = result.lines_skipped > 0;
       if (first == ';')
         {
-          /* comment line: consume it up to and including its line feed.
-             A lone CR in it means the file does not use LF or CRLF line
-             ends (classic Mac OS files end lines with CR alone), so the
-             line ends are not trusted: the input is rejected rather than
-             read as one long comment and taken as empty. */
-          auto line_complete = false;
-          auto pending_cr = false;
-          while (not line_complete)
+          auto const line_end = skip_comment_line(input_handle);
+          if (line_end == Comment_line_end::lone_carriage_return)
             {
-              auto const fragment = scan_line_fragment(input_handle);
-              if (has_lone_carriage_return(fragment.view, pending_cr))
-                {
-                  return false;
-                }
-              consume_fragment(input_handle, fragment);
-              line_complete = fragment.has_newline;
-              if (not line_complete)
-                {
-                  rest = fastx_file_fill_buffer(input_handle);
-                  if (rest == 0)
-                    {
-                      /* comment line ends the input, unless its last
-                         byte is a lone CR */
-                      return not pending_cr;
-                    }
-                }
+              result.valid = false;
+              return result;
+            }
+          if (line_end == Comment_line_end::end_of_input)
+            {
+              result.rest = 0;
+              return result;
             }
         }
-      else if (lines_skipped == 0)
-        {
-          return true;  // no comment line yet: nothing else is skipped
-        }
-      else if (first == '\r')
+      else if (in_comment_block and (first == '\r'))
         {
           /* blank CRLF line: the CR must be followed by a LF */
           ++input_handle->file_buffer.position;
-          rest = fastx_file_fill_buffer(input_handle);
-          if ((rest == 0) or (input_handle->file_buffer.peek() != '\n'))
+          result.rest = fastx_file_fill_buffer(input_handle);
+          if ((result.rest == 0) or (input_handle->file_buffer.peek() != '\n'))
             {
-              return false;
+              result.valid = false;
+              return result;
             }
           ++input_handle->file_buffer.position;
         }
-      else if (first == '\n')
+      else if (in_comment_block and (first == '\n'))
         {
           /* blank LF line */
           ++input_handle->file_buffer.position;
         }
       else
         {
-          return true;  // start of the first record (or not a sequence file)
+          /* no comment line yet, or the start of the first record (or not
+             a sequence file): nothing else is skipped */
+          return result;
         }
-      ++lines_skipped;
-      rest = fastx_file_fill_buffer(input_handle);
+      ++result.lines_skipped;
+      result.rest = fastx_file_fill_buffer(input_handle);
     }
-  return true;
+  return result;
 }
 
 
@@ -687,10 +701,10 @@ auto fastx_open(char const * filename, struct Parameters const & parameters) -> 
   /* skip any ';' comment lines and blank lines before the first FASTA
      record, then examine the first char and see if it is > or @ */
 
-  uint64_t rest = 0;
-  uint64_t lines_skipped = 0;
-  auto const leading_lines_valid =
-    fastx_skip_leading_comments(input_handle.get(), rest, lines_skipped);
+  auto const leading_lines = fastx_skip_leading_comments(input_handle.get());
+  auto const rest = leading_lines.rest;
+  auto const lines_skipped = leading_lines.lines_skipped;
+  auto const leading_lines_valid = leading_lines.valid;
 
   input_handle->is_empty = true;
   input_handle->is_fastq = false;
@@ -700,8 +714,8 @@ auto fastx_open(char const * filename, struct Parameters const & parameters) -> 
       input_handle->is_empty = false;
 
       auto filetype = 0;
-      auto const * first = input_handle->file_buffer.data()
-        + input_handle->file_buffer.position;
+      auto const * first = std::next(input_handle->file_buffer.data(),
+        static_cast<std::ptrdiff_t>(input_handle->file_buffer.position));
 
       if (not leading_lines_valid)
         {
