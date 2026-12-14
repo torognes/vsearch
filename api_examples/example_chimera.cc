@@ -331,6 +331,133 @@ static int run_abskew_default_tests()
 }
 
 
+/* The uchime scoring options had no range check on the library path: the
+   command line rejected --dn 0, but a library caller's opt_dn = 0 reached the
+   h-score, whose 'no' denominator it lets fall to 0. chimera_detect_init() and
+   chimera_detect_batch() now refuse the same values as the command line, with
+   the same messages; uchime2/uchime3 do not read --mindiffs, --mindiv or
+   --minh and still accept any value there. */
+enum struct Entry : unsigned char { single, batch };
+
+static std::string scoring_error(ChimeraMode const mode, Entry const entry,
+                                 void (*const set)(struct Parameters &))
+{
+  struct Parameters parameters;
+  parameters.opt_wordlength = 8;
+  parameters.opt_threads = 1;
+  set(parameters);
+  VsearchSession const session(parameters);
+
+  std::vector<std::string> ref_labels, ref_seqs;
+  read_fasta("data/chimera_ref.fasta", ref_labels, ref_seqs);
+  Database db;
+  db.init();
+  for (size_t i = 0; i < ref_labels.size(); i++)
+    {
+      db.add(false, SeqRecord{make_view(ref_labels[i]), make_view(ref_seqs[i]),
+                              View<char>{}}, 1);
+    }
+  dust_all(db, parameters);
+  Dbindex dbindex;
+  dbindex.prepare(parameters.opt_dbmask, db, parameters);
+  dbindex.add_all_sequences(parameters.opt_dbmask, db, parameters);
+
+  try
+    {
+      if (entry == Entry::single)
+        {
+          struct chimera_info_s * ci = chimera_info_alloc();
+          try
+            {
+              chimera_detect_init(ci, parameters, dbindex, db, mode);
+            }
+          catch (...)
+            {
+              chimera_info_free(ci);
+              throw;
+            }
+          chimera_detect_cleanup(ci);
+          chimera_info_free(ci);
+        }
+      else
+        {
+          std::string const label = "query";
+          std::string const sequence = ref_seqs.front();
+          std::vector<struct query_record_s> queries {
+            query_record_s{make_view(label), make_view(sequence), 1}};
+          std::vector<struct chimera_result_s> results(queries.size());
+          chimera_detect_batch(parameters, dbindex, db,
+                               make_view(queries), make_span(results), mode);
+        }
+    }
+  catch (VsearchError const & error)
+    {
+      return error.message;
+    }
+  return "";
+}
+
+
+static int run_scoring_validation_tests()
+{
+  struct Case {
+    ChimeraMode mode;
+    Entry entry;
+    void (*set)(struct Parameters &);
+    char const * expected;  /* "" when the value must be accepted */
+    char const * name;
+  };
+  Case const cases[] = {
+    { ChimeraMode::uchime_ref, Entry::single,
+      [](struct Parameters & p) { p.opt_dn = 0.0; },
+      "Argument to --dn must be > 0", "dn 0" },
+    { ChimeraMode::uchime_ref, Entry::single,
+      [](struct Parameters & p) { p.opt_xn = 1.0; },
+      "Argument to --xn must be > 1", "xn 1" },
+    { ChimeraMode::uchime_denovo, Entry::single,
+      [](struct Parameters & p) { p.opt_mindiffs = 0; },
+      "Argument to --mindiffs must be > 0", "mindiffs 0" },
+    { ChimeraMode::uchime_ref, Entry::single,
+      [](struct Parameters & p) { p.opt_mindiv = 0.0; },
+      "Argument to --mindiv must be > 0", "mindiv 0" },
+    { ChimeraMode::chimeras_denovo, Entry::single,
+      [](struct Parameters & p) { p.opt_minh = -1.0; },
+      "Argument to --minh must be > 0", "minh -1" },
+    { ChimeraMode::uchime_ref, Entry::batch,
+      [](struct Parameters & p) { p.opt_dn = 0.0; },
+      "Argument to --dn must be > 0", "dn 0 (batch)" },
+    { ChimeraMode::uchime3_denovo, Entry::batch,
+      [](struct Parameters & p) { p.opt_xn = 0.5; },
+      "Argument to --xn must be > 1", "xn 0.5 (batch, uchime3)" },
+    { ChimeraMode::uchime2_denovo, Entry::single,
+      [](struct Parameters & p) { p.opt_mindiffs = 0; p.opt_mindiv = 0.0; p.opt_minh = 0.0; },
+      "", "uchime2 ignores mindiffs, mindiv, minh" },
+    { ChimeraMode::uchime3_denovo, Entry::batch,
+      [](struct Parameters & p) { p.opt_mindiffs = 0; p.opt_mindiv = 0.0; p.opt_minh = 0.0; },
+      "", "uchime3 ignores mindiffs, mindiv, minh (batch)" },
+    { ChimeraMode::uchime_ref, Entry::single,
+      [](struct Parameters &) {},
+      "", "defaults" },
+  };
+
+  int failures = 0;
+  for (auto const & c : cases)
+    {
+      auto const message = scoring_error(c.mode, c.entry, c.set);
+      if (message.find(c.expected) == std::string::npos or
+          (c.expected[0] == '\0' and not message.empty()))
+        {
+          std::fprintf(stderr, "FAIL: scoring options %s: expected \"%s\", got \"%s\"\n",
+                       c.name, c.expected, message.c_str());
+          ++failures;
+          continue;
+        }
+      std::fprintf(stderr, "PASS: scoring options %s\n", c.name);
+    }
+  return failures;
+}
+
+
 int main() {
     int rc = run_chimera_tsv();
     if (rc != 0)
@@ -340,5 +467,6 @@ int main() {
 
     int failures = run_batch_tests();
     failures += run_abskew_default_tests();
+    failures += run_scoring_validation_tests();
     return failures == 0 ? 0 : 1;
 }
