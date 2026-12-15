@@ -17,4 +17,5 @@
 ## definition lists, pages with no YAML front matter -- and would
 ## publish a folder that looks nothing like the rest of the site.
 
+v2.33.0
 v2.32.0
