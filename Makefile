@@ -47,7 +47,15 @@ BINDIR ?= bin
 # Ask src/ what the binary is called rather than guessing: only src/Makefile
 # knows the target triple, and a stale vsearch.exe from an earlier cross build
 # must not be installed alongside the native one.
-BIN := $(shell $(MAKE) -s -C src print-bin)
+#
+# CXX is handed down explicitly: before GNU make 4.4, a $(shell ...) run while
+# this file is parsed does not see the variables given on the command line,
+# so "make CXX=x86_64-w64-mingw32-g++ install" asked src/ about a native build
+# and got "vsearch" instead of "vsearch.exe" (debian:11 has make 4.3). Only a
+# CXX the user set is passed: make's default must stay a default down there,
+# or src/Makefile's fallback to c++ (stock FreeBSD has no g++) never fires.
+BIN := $(shell $(MAKE) -s -C src print-bin \
+  $(if $(filter-out default,$(origin CXX)),CXX='$(CXX)'))
 
 # The '+' prefix on every use below marks the line as a recursive make.
 # GNU make before 4.4 looks for the literal text "$(MAKE)" in the recipe
