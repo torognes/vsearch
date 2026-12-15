@@ -121,7 +121,12 @@ BZIP2 ?= 1
 # Probed with -include rather than a generated "#include" line, because a
 # '#' inside a $(shell ...) call still starts a makefile comment on GNU make
 # before 4.3 and fails the parse with "unterminated call to function 'shell'".
-has-header = $(shell $(CXX) -fsyntax-only -include $(1) -x c++ /dev/null \
+#
+# $(CPPFLAGS) is part of the probe, as it was of configure's
+# AC_CHECK_HEADERS: conda, for one, has zlib.h only under $PREFIX/include
+# and says so with CPPFLAGS=-I$PREFIX/include. Without it the probe fails
+# there and vsearch is built, silently, with no gzip or bzip2 support.
+has-header = $(shell $(CXX) $(CPPFLAGS) -fsyntax-only -include $(1) -x c++ /dev/null \
   >/dev/null 2>&1 && echo yes)
 
 ifeq ($(ZLIB),1)
