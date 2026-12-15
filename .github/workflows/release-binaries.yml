@@ -157,7 +157,7 @@ jobs:
             sed -i "s|^# deb http://snapshot|deb http://snapshot|" /etc/apt/sources.list
             sed -i "s|^deb http://deb.debian.org|# deb http://deb.debian.org|" /etc/apt/sources.list
             # snapshot.debian.org throttles, and resets connections mid-file
-            # ("Connection reset by peer"). bullseye's apt (2.2) does not
+            # ("Connection reset by peer"). The apt of bullseye (2.2) does not
             # retry a failed download unless told to, and a reset can outlast
             # its immediate retries, so the whole install is also given three
             # tries, 30 s apart.
