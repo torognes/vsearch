@@ -59,6 +59,7 @@
 */
 
 #include "warn.hpp"  // vsearch::warn
+#include "fatal.hpp"  // fatal_detail::throw_on_fatal
 #include "logfile.hpp"  // log_file::handle
 #include "print_view.hpp"  // fprint
 #include <cstdio>  // std::FILE, std::fputs, stderr
@@ -85,7 +86,11 @@ namespace vsearch
 
 
   auto warn(char const * message) -> void {
-    emit(stderr, message);
+    /* only on the command line: a library session writes nothing to stderr
+       (LIBRARY_API.md, "Output and I/O") */
+    if (not fatal_detail::throw_on_fatal()) {
+      emit(stderr, message);
+    }
 
     auto * const log = log_file::handle();
     if (log != nullptr) {
