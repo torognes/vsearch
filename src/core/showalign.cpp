@@ -58,6 +58,7 @@
 
 */
 
+#include "core/showalign.hpp"
 #include "vsearch.hpp"
 #include "utils/cigar.hpp"
 #include "utils/maps/four_bit.hpp"

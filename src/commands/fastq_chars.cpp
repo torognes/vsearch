@@ -58,6 +58,7 @@
 
 */
 
+#include "commands/fastq_chars.hpp"
 #include "vsearch.hpp"
 #include "core/fastq.hpp"
 #include "utils/base_mapping.hpp"

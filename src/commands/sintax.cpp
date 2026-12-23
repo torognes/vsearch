@@ -77,6 +77,7 @@
 
 */
 
+#include "commands/sintax.hpp"
 #include "utils/view.hpp"
 #include "utils/span.hpp"
 #include "vsearch.hpp"

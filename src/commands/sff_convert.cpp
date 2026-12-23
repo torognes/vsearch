@@ -58,6 +58,7 @@
 
 */
 
+#include "commands/sff_convert.hpp"
 #include "vsearch.hpp"
 #include "core/attributes.hpp"  // struct OutputAnnotations
 #include "core/fastq.hpp"
@@ -151,6 +152,8 @@ struct sff_read_stats {
 };
 
 
+namespace {
+
 auto round_up_to_8(uint16_t const n_bytes) -> uint16_t {
   // add stub to guarantee overflow into the next bucket, then zero
   // out the remainder bits
@@ -167,7 +170,6 @@ auto round_up_to_8(uint16_t const n_bytes) -> uint16_t {
 }
 
 
-namespace {
 auto fskip(std::FILE * file_handle, uint64_t const length) -> uint64_t
 {
   /* read given amount of data from a stream and ignore it */

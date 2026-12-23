@@ -58,6 +58,7 @@
 
 */
 
+#include "seqcmp.hpp"
 #include "utils/maps/four_bit.hpp"
 #include "view.hpp"  // View<char>
 #include <algorithm>  // std::mismatch

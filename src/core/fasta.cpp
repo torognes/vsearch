@@ -58,6 +58,7 @@
 
 */
 
+#include "core/fasta.hpp"
 #include "utils/view.hpp"
 #include "core/seq_record.hpp"
 #include "vsearch.hpp"

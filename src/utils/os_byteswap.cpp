@@ -62,6 +62,8 @@
 // C++23 refactoring: replace with std::byteswap()
 
 
+#include "os_byteswap.hpp"
+
 #if defined(_MSC_VER) || defined(_WIN32)
 
 #include <cstdint>  // uint16_t, uint32_t, uint64_t

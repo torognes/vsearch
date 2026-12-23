@@ -58,6 +58,7 @@
 
 */
 
+#include "compare_strings_nocase.hpp"
 #include "ascii_case.hpp"  // to_upper
 #include "view.hpp"
 #include <algorithm>  // std::search, std::equal

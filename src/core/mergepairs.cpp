@@ -342,7 +342,6 @@ auto merge_sym(char & sym,       char & qual,
         }
     }
 }
-}  // anonymous namespace
 
 
 auto merge(merge_data_t & a_read_pair, QualityTables const & tables,
@@ -466,8 +465,6 @@ auto merge(merge_data_t & a_read_pair, QualityTables const & tables,
     }
 }
 
-
-namespace {
 /* What the diagonal search settled on, returned by value rather than written
    onto the read pair. The distinction is not cosmetic: storing these three
    into a_read_pair from inside optimize() -- even after the diagonal loop has

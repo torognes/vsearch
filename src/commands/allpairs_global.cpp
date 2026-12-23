@@ -58,6 +58,7 @@
 
 */
 
+#include "commands/allpairs_global.hpp"
 #include "vsearch.hpp"
 #include "utils/progress.hpp"
 #include "core/attributes.hpp"  // struct OutputAnnotations

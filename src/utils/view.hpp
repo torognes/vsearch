@@ -104,7 +104,7 @@ public:
     : start_ {start},
       length_ {length} {
     assert((start != nullptr) or (length == 0));
-    assert(length <= std::numeric_limits<std::ptrdiff_t>::max());
+    assert(length <= static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max()));
   }
 
   // Operators
