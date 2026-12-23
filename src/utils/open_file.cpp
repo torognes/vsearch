@@ -129,6 +129,7 @@ namespace {
 
   // Both output openers report an open failure the same way; only the
   // null-filename policy differs between them.
+  [[noreturn]]
   auto fatal_output_open_failed(char const * filename,
                                 OutputOption const option) -> void {
     assert(filename != nullptr);
