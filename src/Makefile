@@ -89,9 +89,15 @@ endif
 #    so a -Wno- flag has to be probed through its positive spelling.
 ##############################################################################
 
+# Clang only warns about an unknown -W option and exits with 0, hence -Werror.
+# With -Werror, a driver flag that -fsyntax-only leaves unused, such as a
+# -stdlib=libc++ in CXX, would fail every probe: that warning is turned off
+# (GCC silently ignores the option).
+PROBE_FLAGS := -std=c++11 -Werror -Wno-unused-command-line-argument
+
 # $(call cxx-accepts,FLAG) -> FLAG, or empty
 cxx-accepts = $(shell printf 'int main(){return 0;}' | \
-  $(CXX) -std=c++11 $(1) -fsyntax-only -x c++ - >/dev/null 2>&1 && echo '$(1)')
+  $(CXX) $(PROBE_FLAGS) $(1) -fsyntax-only -x c++ - >/dev/null 2>&1 && echo '$(1)')
 
 # GCC before 5 reports -Wmissing-field-initializers (implied by -Wextra) for
 # "T value {}", which initializes every member and leaves nothing to report
@@ -100,13 +106,34 @@ cxx-accepts = $(shell printf 'int main(){return 0;}' | \
 WARN_SUPPRESS := $(patsubst -Wignored-attributes,-Wno-ignored-attributes, \
                    $(call cxx-accepts,-Wignored-attributes))
 WARN_SUPPRESS += $(shell printf 'struct A{int f;int s;};int main(){A const v{};return v.f;}' | \
-  $(CXX) -std=c++11 -Wextra -Werror -fsyntax-only -x c++ - >/dev/null 2>&1 || \
+  $(CXX) $(PROBE_FLAGS) -Wextra -fsyntax-only -x c++ - >/dev/null 2>&1 || \
   echo -Wno-missing-field-initializers)
 
-# Debug-only warnings introduced by GCC 6 and GCC 7.
-WARN_DEBUG_RECENT := $(foreach w, -Wduplicated-branches -Wduplicated-cond \
-                                  -Wformat-overflow -Wnull-dereference, \
+# Debug-only warnings that some supported compilers do not know: introduced by
+# GCC 4.9, 6 and 7, or specific to GCC. One compiler start per flag, so probed
+# in debug builds only.
+ifdef DEBUG
+WARN_DEBUG_RECENT := $(foreach w, -Wdate-time -Wduplicated-branches \
+                                  -Wduplicated-cond -Wformat-overflow \
+                                  -Wlogical-op -Wnull-dereference \
+                                  -Wunsafe-loop-optimizations, \
                        $(call cxx-accepts,$(w)))
+# The C++ list also holds the clang warnings. swarm, swipe and mumu select them
+# by compiler version (since_gcc, since_clang); here the probe does it, so a
+# newer compiler gets the flags it introduced and an older one skips them.
+# Left out, because they report intentional code: -Wcast-function-type,
+# -Wreserved-identifier, -Wswitch-enum and -Wunreachable-code-break.
+WARN_DEBUG_RECENT_CXX := $(foreach w, \
+    -Wassign-enum -Wcomma -Wconditional-uninitialized -Wdeprecated \
+    -Wduplicate-enum -Wextra-semi -Wextra-semi-stmt -Wformat-signedness \
+    -Wformat-type-confusion -Wheader-hygiene -Wimplicit-fallthrough \
+    -Wlifetime-safety-permissive -Wloop-analysis -Wmismatched-tags \
+    -Wmissing-noreturn -Wmissing-variable-declarations -Wover-aligned \
+    -Wshadow-all -Wshift-bool -Wshift-sign-overflow -Wsuggest-override \
+    -Wundefined-reinterpret-cast -Wunreachable-code \
+    -Wunused-member-function -Wunused-template -Wuseless-cast, \
+  $(call cxx-accepts,$(w)))
+endif
 
 ##############################################################################
 # 3. Compression support.  zlib and bzip2 are dlopen()ed at run time, so this
@@ -172,15 +199,16 @@ endif
 # some C-style casts, because AltiVec vector-value reinterpretations have no
 # portable C++ named-cast equivalent.
 ifdef DEBUG
-  WARN_C   := -Wcast-align -Wdate-time -Wdouble-promotion -Wfloat-equal \
-              -Wformat=2 -Wlogical-op -Wshadow -Wuninitialized \
-              -Wunsafe-loop-optimizations -Wunused -Wunused-macros -Wvla \
+  WARN_C   := -Wcast-align -Wdouble-promotion -Wfloat-equal \
+              -Wformat=2 -Wshadow -Wuninitialized -Wunused -Wunused-macros \
+              -Wvla \
               $(WARN_DEBUG_RECENT)
   # C++-only: the bundled C sources (md5.c, sha1.c) rely on many implicit
   # integer conversions and sha1.c intentionally casts away const, so these
   # stay out of the C flags.
   WARN_CXX := -Wcast-qual -Wconversion -Wnon-virtual-dtor -Wold-style-cast \
-              -Woverloaded-virtual -Wsign-conversion -Wuseless-cast
+              -Woverloaded-virtual -Wsign-conversion \
+              $(WARN_DEBUG_RECENT_CXX)
 endif
 
 ifdef SANITIZE
@@ -305,6 +333,11 @@ DEPFILES := $(EXE_OBJS:.o=.d) $(LIB_OBJS:.o=.d)
 # intrinsic to that code, not ours to fix.
 $(EXE_DIR)/vendored/city.o $(LIB_DIR)/vendored/city.o: \
   PRIVATE := -Wno-sign-compare -Wno-conversion -Wno-sign-conversion -Ivendored
+# md5.c and sha1.c read their input block through a cast to a 32-bit pointer.
+# Long-term goal: audit this C code, remove the parts vsearch does not use, and
+# port the rest to modern C++; this exception then goes away.
+$(EXE_DIR)/vendored/md5.o  $(LIB_DIR)/vendored/md5.o \
+$(EXE_DIR)/vendored/sha1.o $(LIB_DIR)/vendored/sha1.o: PRIVATE := -Wno-cast-align
 $(EXE_DIR)/arch/x86_64/SSE2/increment_counters.o \
 $(LIB_DIR)/arch/x86_64/SSE2/increment_counters.o:  PRIVATE := -msse2
 $(EXE_DIR)/arch/x86_64/SSSE3/increment_counters.o \

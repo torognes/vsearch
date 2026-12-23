@@ -159,6 +159,7 @@ public:
   /* Report the recorded error and terminate. Main thread only, after join.
      A parse error was recorded by the input handle itself (deferred-error
      mode), which holds its message. */
+  [[noreturn]]
   auto report(struct Parameters const & parameters, fastx_s const & fastq_fwd,
               fastx_s const & fastq_rev) const -> void
   {

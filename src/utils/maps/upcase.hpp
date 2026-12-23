@@ -122,7 +122,7 @@ namespace vsearch
             'N','N','N','N','N','N','N','N','N','N','N','N','N','N','N','N',
             'N','N','N','N','N','N','N','N','N','N','N','N','N','N','N','N',
             'N','N','N','N','N','N','N','N','N','N','N','N','N','N','N','N',
-          },};;
+          },};
         return static_cast<char>(table[to_uchar(nucleotide)]);
       }
 

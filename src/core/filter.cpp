@@ -78,7 +78,6 @@
 #include <cmath>  // std::signbit
 #include <cstdint>  // int64_t, uint64_t
 #include <cstdio>  // std::FILE
-#include <cstdlib>  // std::abort
 #include <limits>
 
 
@@ -96,7 +95,6 @@ namespace {
   auto const bound = vsearch::classify_quality(quality_score, parameters);
   fatal(vsearch::quality_out_of_range_message(bound, quality_score, parameters,
                                               input_handle.quality_location()));
-  std::abort();  // unreachable: fatal() exits or throws, and is not [[noreturn]]
 }
 
 

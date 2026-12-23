@@ -269,7 +269,7 @@ namespace {
    and leaves via _exit() without flushing stdio. This catches a refused
    allocation (operator new gets nullptr); it cannot catch a kernel OOM kill
    of an overcommitted allocation. */
-auto vsearch_new_handler() -> void
+[[noreturn]] auto vsearch_new_handler() -> void
 {
   static char const message[] = "\n\nFatal error: Unable to allocate enough memory.\n";
   ssize_t const written = write(STDERR_FILENO, message, sizeof(message) - 1);

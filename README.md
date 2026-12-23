@@ -29,7 +29,7 @@ VSEARCH stands for vectorized search, as the tool takes advantage of parallelism
 Various packages, plugins and wrappers for VSEARCH are also available from other sources - see [below](https://github.com/torognes/vsearch#packages-plugins-and-wrappers).
 
 The source code compiles correctly with `gcc` (version 4.8.5 and later)
-and `llvm-clang` (3.8 to 19.0). The source code should also compile on
+and `llvm-clang` (9 to 23). The source code should also compile on
 [FreeBSD](https://www.freebsd.org/) and
 [NetBSD](https://www.netbsd.org/) systems.
 
