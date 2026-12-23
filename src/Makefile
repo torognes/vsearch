@@ -128,8 +128,9 @@ WARN_DEBUG_RECENT_CXX := $(foreach w, \
     -Wduplicate-enum -Wextra-semi -Wextra-semi-stmt -Wformat-signedness \
     -Wformat-type-confusion -Wheader-hygiene -Wimplicit-fallthrough \
     -Wlifetime-safety-permissive -Wloop-analysis -Wmismatched-tags \
-    -Wmissing-noreturn -Wmissing-variable-declarations -Wover-aligned \
-    -Wshadow-all -Wshift-bool -Wshift-sign-overflow -Wsuggest-override \
+    -Wmissing-noreturn -Wmissing-prototypes \
+    -Wmissing-variable-declarations -Wover-aligned -Wshadow-all \
+    -Wshift-bool -Wshift-sign-overflow -Wsuggest-override \
     -Wundefined-reinterpret-cast -Wunreachable-code \
     -Wunused-member-function -Wunused-template -Wuseless-cast, \
   $(call cxx-accepts,$(w)))
