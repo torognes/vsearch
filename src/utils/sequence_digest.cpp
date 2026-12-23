@@ -68,8 +68,10 @@
 #include "vendored/sha1.h"  // SHA1_CTX, SHA1_Init, SHA1_Update, SHA1_Final
 #include <algorithm>  // std::copy
 #include <array>  // std::array
+#include <cassert>
 #include <cstddef>  // std::size_t
 #include <cstdio>  // std::FILE, std::fputs
+#include <limits>
 #include <vector>  // std::vector
 
 
@@ -108,7 +110,7 @@ auto to_hexadecimal(std::array<unsigned char, digest_length> const & digest)
 }
 
 
-auto SHA1(unsigned char const * data, unsigned long const len, unsigned char * digest) -> void
+auto SHA1(unsigned char const * data, std::size_t const len, unsigned char * digest) -> void
 {
   if (digest == nullptr)
     {
@@ -121,15 +123,17 @@ auto SHA1(unsigned char const * data, unsigned long const len, unsigned char * d
 }
 
 
-auto MD5(void * data, unsigned long const len, unsigned char * digest) -> void
+auto MD5(void * data, std::size_t const len, unsigned char * digest) -> void
 {
   if (digest == nullptr)
     {
       fatal("Error in computing MD5 digest");
     }
+  // MD5_Update() takes an unsigned long, which has 32 bits on Windows
+  assert(len <= std::numeric_limits<unsigned long>::max());
   MD5_CTX a_context;
   MD5_Init(&a_context);
-  MD5_Update(&a_context, data, len);
+  MD5_Update(&a_context, data, static_cast<unsigned long>(len));
   MD5_Final(digest, &a_context);
 }
 
