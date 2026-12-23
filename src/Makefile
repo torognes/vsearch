@@ -118,7 +118,21 @@ WARN_DEBUG_RECENT := $(foreach w, -Wdate-time -Wduplicated-branches \
                                   -Wlogical-op -Wnull-dereference \
                                   -Wunsafe-loop-optimizations, \
                        $(call cxx-accepts,$(w)))
-WARN_DEBUG_RECENT_CXX := $(call cxx-accepts,-Wuseless-cast)
+# The C++ list also holds the clang warnings. swarm, swipe and mumu select them
+# by compiler version (since_gcc, since_clang); here the probe does it, so a
+# newer compiler gets the flags it introduced and an older one skips them.
+# Left out, because they report intentional code: -Wcast-function-type,
+# -Wreserved-identifier, -Wswitch-enum and -Wunreachable-code-break.
+WARN_DEBUG_RECENT_CXX := $(foreach w, \
+    -Wassign-enum -Wcomma -Wconditional-uninitialized -Wdeprecated \
+    -Wduplicate-enum -Wextra-semi -Wextra-semi-stmt -Wformat-signedness \
+    -Wformat-type-confusion -Wheader-hygiene -Wimplicit-fallthrough \
+    -Wlifetime-safety-permissive -Wloop-analysis -Wmismatched-tags \
+    -Wmissing-noreturn -Wmissing-variable-declarations -Wover-aligned \
+    -Wshadow-all -Wshift-bool -Wshift-sign-overflow -Wsuggest-override \
+    -Wundefined-reinterpret-cast -Wunreachable-code \
+    -Wunused-member-function -Wunused-template -Wuseless-cast, \
+  $(call cxx-accepts,$(w)))
 endif
 
 ##############################################################################
