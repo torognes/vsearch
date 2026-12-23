@@ -319,6 +319,11 @@ DEPFILES := $(EXE_OBJS:.o=.d) $(LIB_OBJS:.o=.d)
 # intrinsic to that code, not ours to fix.
 $(EXE_DIR)/vendored/city.o $(LIB_DIR)/vendored/city.o: \
   PRIVATE := -Wno-sign-compare -Wno-conversion -Wno-sign-conversion -Ivendored
+# md5.c and sha1.c read their input block through a cast to a 32-bit pointer.
+# Long-term goal: audit this C code, remove the parts vsearch does not use, and
+# port the rest to modern C++; this exception then goes away.
+$(EXE_DIR)/vendored/md5.o  $(LIB_DIR)/vendored/md5.o \
+$(EXE_DIR)/vendored/sha1.o $(LIB_DIR)/vendored/sha1.o: PRIVATE := -Wno-cast-align
 $(EXE_DIR)/arch/x86_64/SSE2/increment_counters.o \
 $(LIB_DIR)/arch/x86_64/SSE2/increment_counters.o:  PRIVATE := -msse2
 $(EXE_DIR)/arch/x86_64/SSSE3/increment_counters.o \
