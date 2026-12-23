@@ -58,6 +58,7 @@
 
 */
 
+#include "commands/sortbysize.hpp"
 #include "vsearch.hpp"
 #include "commands/deck.hpp"
 #include "core/db.hpp"

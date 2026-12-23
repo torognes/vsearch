@@ -58,6 +58,7 @@
 
 */
 
+#include "commands/derep_prefix.hpp"
 #include "utils/view.hpp"
 #include "vsearch.hpp"
 #include "core/attributes.hpp"  // struct OutputAnnotations

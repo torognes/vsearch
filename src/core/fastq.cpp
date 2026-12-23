@@ -58,6 +58,7 @@
 
 */
 
+#include "core/fastq.hpp"
 #include "utils/view.hpp"
 #include "vsearch.hpp"
 #include "core/attributes.hpp"

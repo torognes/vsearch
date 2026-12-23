@@ -58,6 +58,7 @@
 
 */
 
+#include "commands/search_exact.hpp"
 #include "utils/span.hpp"
 #include "utils/view.hpp"
 #include "vsearch.hpp"

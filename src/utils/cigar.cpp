@@ -58,6 +58,7 @@
 
 */
 
+#include "cigar.hpp"
 #include "cigar_operations.hpp"
 #include "fatal.hpp"
 #include "print_view.hpp"  // fprint

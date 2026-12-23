@@ -58,6 +58,7 @@
 
 */
 
+#include "commands/fastq_stats.hpp"
 #include "vsearch.hpp"
 #include "core/fastq.hpp"
 #include "core/quality_range.hpp"  // vsearch::check_quality_score

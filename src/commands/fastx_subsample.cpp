@@ -58,6 +58,7 @@
 
 */
 
+#include "commands/fastx_subsample.hpp"
 #include "vsearch.hpp"
 #include "core/attributes.hpp"  // struct OutputAnnotations
 #include "core/db.hpp"

@@ -58,6 +58,7 @@
 
 */
 
+#include "commands/orient.hpp"
 #include "utils/span.hpp"
 #include "utils/view.hpp"
 #include "vsearch.hpp"

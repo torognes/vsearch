@@ -58,6 +58,7 @@
 
 */
 
+#include "commands/rereplicate.hpp"
 #include "vsearch.hpp"
 #include <memory>  // std::unique_ptr
 #include "core/attributes.hpp"  // struct OutputAnnotations

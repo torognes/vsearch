@@ -58,6 +58,7 @@
 
 */
 
+#include "commands/sff_convert.hpp"
 #include "vsearch.hpp"
 #include "core/attributes.hpp"  // struct OutputAnnotations
 #include "core/fastq.hpp"
