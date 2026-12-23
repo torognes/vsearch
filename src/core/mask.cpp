@@ -65,6 +65,7 @@
 #include "core/mask.hpp"
 #include "core/db.hpp"
 #include "utils/ascii_case.hpp"  // to_upper
+#include "utils/maps/to_uchar.hpp"
 #include "utils/maps/two_bit.hpp"
 #include "utils/threads.hpp"
 #include "utils/worker_loop.hpp"
@@ -323,7 +324,7 @@ static auto dust_core(Span<char> const sequence, MaskStyle const style) -> void
               std::transform(original, std::next(original, worst.end - worst.begin + 1),
                              region.begin(),
                              [](char const nucleotide) -> char {
-                               return static_cast<char>(nucleotide | 32U);  // check_5th_bit (0x20)
+                               return static_cast<char>(vsearch::maps::to_uchar(nucleotide) | 32U);  // check_5th_bit (0x20)
                              });
             }
 
