@@ -132,8 +132,23 @@ WARN_DEBUG_RECENT_CXX := $(foreach w, \
     -Wmissing-variable-declarations -Wover-aligned -Wshadow-all \
     -Wshift-bool -Wshift-sign-overflow -Wsuggest-override \
     -Wundefined-reinterpret-cast -Wunreachable-code \
-    -Wunused-member-function -Wunused-template -Wuseless-cast, \
+    -Wunused-member-function -Wunused-template, \
   $(call cxx-accepts,$(w)))
+
+# Some flags are known to old GCC versions, but reported on correct code until
+# a later version. These releases are frozen, so here a version number is
+# enough. GCC_MAJOR is empty for clang, which always claims to be GCC 4.
+GCC_MAJOR := $(shell echo '__clang__ __GNUC__' | \
+  $(CXX) -x c++ -E -P - 2>/dev/null | awk '$$1 == "__clang__" {print $$2}')
+# $(call since-gcc,VERSION,FLAGS) -> FLAGS, or empty if GCC is older than VERSION
+since-gcc = $(if $(shell [ $(or $(GCC_MAJOR),$(1)) -ge $(1) ] && echo yes),$(2))
+
+# GCC 4: a parameter or variable named like a member function.
+WARN_DEBUG_SHADOW := $(call since-gcc,5,-Wshadow)
+# Before GCC 10: arithmetic on types narrower than int.
+WARN_DEBUG_RECENT_CXX += $(call since-gcc,10,-Wconversion -Wsign-conversion)
+# Before GCC 13: casts between types that are the same on this platform only.
+WARN_DEBUG_RECENT_CXX += $(call since-gcc,13,$(call cxx-accepts,-Wuseless-cast))
 endif
 
 ##############################################################################
@@ -201,14 +216,12 @@ endif
 # portable C++ named-cast equivalent.
 ifdef DEBUG
   WARN_C   := -Wcast-align -Wdouble-promotion -Wfloat-equal \
-              -Wformat=2 -Wshadow -Wuninitialized -Wunused -Wunused-macros \
-              -Wvla \
-              $(WARN_DEBUG_RECENT)
+              -Wformat=2 -Wuninitialized -Wunused -Wunused-macros -Wvla \
+              $(WARN_DEBUG_SHADOW) $(WARN_DEBUG_RECENT)
   # C++-only: the bundled C sources (md5.c, sha1.c) rely on many implicit
   # integer conversions and sha1.c intentionally casts away const, so these
   # stay out of the C flags.
-  WARN_CXX := -Wcast-qual -Wconversion -Wnon-virtual-dtor -Wold-style-cast \
-              -Woverloaded-virtual -Wsign-conversion \
+  WARN_CXX := -Wcast-qual -Wnon-virtual-dtor -Wold-style-cast -Woverloaded-virtual \
               $(WARN_DEBUG_RECENT_CXX)
 endif
 
@@ -334,6 +347,10 @@ DEPFILES := $(EXE_OBJS:.o=.d) $(LIB_OBJS:.o=.d)
 # intrinsic to that code, not ours to fix.
 $(EXE_DIR)/vendored/city.o $(LIB_DIR)/vendored/city.o: \
   PRIVATE := -Wno-sign-compare -Wno-conversion -Wno-sign-conversion -Ivendored
+# POSIX requires the object to function pointer cast that dlsym() needs, but
+# GCC 4.8 reports it.
+$(EXE_DIR)/os/posix/dynlib_loader.o $(LIB_DIR)/os/posix/dynlib_loader.o: \
+  PRIVATE := -Wno-pedantic
 # md5.c and sha1.c read their input block through a cast to a 32-bit pointer.
 # Long-term goal: audit this C code, remove the parts vsearch does not use, and
 # port the rest to modern C++; this exception then goes away.
