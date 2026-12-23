@@ -504,8 +504,6 @@ namespace {
                 sizeof(CELL));
   }
 
-}  // end of anonymous namespace
-
 
 auto dprofile_fill16(CELL * dprofile_word,
                      CELL const * score_matrix_word,
@@ -669,6 +667,8 @@ auto dprofile_fill16(CELL * dprofile_word,
         }
     }
 }
+
+}  // end of anonymous namespace
 
 
 /*
@@ -968,6 +968,9 @@ struct Backtrack16Stats {
 };
 
 
+// anonymous namespace: limit visibility and usage to this translation unit
+namespace {
+
 auto backtrack16(s16info_s & s,
                  char const * dseq,
                  uint64_t const dlen,
@@ -1106,9 +1109,6 @@ auto backtrack16(s16info_s & s,
   return stats;
 }
 
-
-// anonymous namespace: limit visibility and usage to this translation unit
-namespace {
 
   /* Largest magnitudes the 16-bit cell (CELL) representation can hold. Match
      and mismatch scores are stored verbatim in the score matrix, so they must
@@ -1264,6 +1264,9 @@ auto search16_qprep(s16info_s & s, View<char> const qseq) -> void
 }
 
 
+// anonymous namespace: limit visibility and usage to this translation unit
+namespace {
+
 auto compute_score_min(struct s16info_s const & alignment) -> short {
   auto const gap_penalty_max = std::max({
       0,
@@ -1277,6 +1280,8 @@ auto compute_score_min(struct s16info_s const & alignment) -> short {
 
   return static_cast<short>(std::numeric_limits<short>::min() + gap_penalty_max);
 }
+
+}  // end of anonymous namespace
 
 
 auto search16(s16info_s & s,
