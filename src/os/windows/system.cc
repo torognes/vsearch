@@ -82,7 +82,7 @@ auto system_get_cores() -> long
 {
   SYSTEM_INFO si;
   GetSystemInfo(&si);
-  return si.dwNumberOfProcessors;
+  return static_cast<long>(si.dwNumberOfProcessors);
 }
 
 
