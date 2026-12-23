@@ -74,7 +74,7 @@
 #include "utils/view.hpp"
 #include <algorithm>  // std::min
 #include <cstddef>  // std::size_t
-#include <cstdint>  // uint64_t
+#include <cstdint>  // int64_t, uint64_t
 #include <cstdio>  // std::FILE, std::fprintf
 #include <vector>
 
@@ -121,8 +121,8 @@ inline auto report_median(double const median,
 /* Keep only the first n records (--topn), n being at least 1 (CLI-checked) */
 template <typename Element>
 auto truncate_deck(std::vector<Element> & deck,
-                   long int const n_first_sequences) -> void {
-  if (deck.size() > static_cast<unsigned long>(n_first_sequences)) {
+                   int64_t const n_first_sequences) -> void {
+  if (deck.size() > static_cast<uint64_t>(n_first_sequences)) {
     deck.resize(static_cast<std::size_t>(n_first_sequences));
   }
 }

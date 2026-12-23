@@ -173,7 +173,8 @@ inline auto v_load(VECTOR_SHORT const * ptr) -> VECTOR_SHORT {
    the former v_store macro did. */
 template <typename VectorType>
 inline auto v_store(VECTOR_SHORT * ptr, VectorType const vector) -> void {
-  vec_st((__vector unsigned char) vector, 0, (__vector unsigned char *) ptr);
+  vec_st(reinterpret_cast<__vector unsigned char>(vector), 0,
+         reinterpret_cast<__vector unsigned char *>(ptr));
 }
 inline auto v_add(VECTOR_SHORT const lhs, VECTOR_SHORT const rhs) -> VECTOR_SHORT {
   return vec_adds(lhs, rhs);
@@ -184,8 +185,8 @@ inline auto v_sub(VECTOR_SHORT const lhs, VECTOR_SHORT const rhs) -> VECTOR_SHOR
 }
 
 inline auto v_sub_unsigned(VECTOR_SHORT const lhs, VECTOR_SHORT const rhs) -> VECTOR_SHORT {
-  return (VECTOR_SHORT) vec_subs((__vector unsigned short) lhs,
-                                 (__vector unsigned short) rhs);
+  return reinterpret_cast<VECTOR_SHORT>(vec_subs(reinterpret_cast<__vector unsigned short>(lhs),
+                                                 reinterpret_cast<__vector unsigned short>(rhs)));
 }
 
 inline auto v_max(VECTOR_SHORT const lhs, VECTOR_SHORT const rhs) -> VECTOR_SHORT {
@@ -601,23 +602,23 @@ auto dprofile_fill16(CELL * dprofile_word,
           reg7 = v_load(cast_vector16(std::next(score_matrix_word, d[7] + i)));
 
 #ifdef __PPC__
-          reg8  = (__vector signed int) vec_mergeh(reg0, reg1);
-          reg9  = (__vector signed int) vec_mergel(reg0, reg1);
-          reg10 = (__vector signed int) vec_mergeh(reg2, reg3);
-          reg11 = (__vector signed int) vec_mergel(reg2, reg3);
-          reg12 = (__vector signed int) vec_mergeh(reg4, reg5);
-          reg13 = (__vector signed int) vec_mergel(reg4, reg5);
-          reg14 = (__vector signed int) vec_mergeh(reg6, reg7);
-          reg15 = (__vector signed int) vec_mergel(reg6, reg7);
+          reg8  = reinterpret_cast<__vector signed int>(vec_mergeh(reg0, reg1));
+          reg9  = reinterpret_cast<__vector signed int>(vec_mergel(reg0, reg1));
+          reg10 = reinterpret_cast<__vector signed int>(vec_mergeh(reg2, reg3));
+          reg11 = reinterpret_cast<__vector signed int>(vec_mergel(reg2, reg3));
+          reg12 = reinterpret_cast<__vector signed int>(vec_mergeh(reg4, reg5));
+          reg13 = reinterpret_cast<__vector signed int>(vec_mergel(reg4, reg5));
+          reg14 = reinterpret_cast<__vector signed int>(vec_mergeh(reg6, reg7));
+          reg15 = reinterpret_cast<__vector signed int>(vec_mergel(reg6, reg7));
 
-          reg16 = (__vector signed long long) vec_mergeh(reg8,  reg10);
-          reg17 = (__vector signed long long) vec_mergel(reg8,  reg10);
-          reg18 = (__vector signed long long) vec_mergeh(reg12, reg14);
-          reg19 = (__vector signed long long) vec_mergel(reg12, reg14);
-          reg20 = (__vector signed long long) vec_mergeh(reg9,  reg11);
-          reg21 = (__vector signed long long) vec_mergel(reg9,  reg11);
-          reg22 = (__vector signed long long) vec_mergeh(reg13, reg15);
-          reg23 = (__vector signed long long) vec_mergel(reg13, reg15);
+          reg16 = reinterpret_cast<__vector signed long long>(vec_mergeh(reg8,  reg10));
+          reg17 = reinterpret_cast<__vector signed long long>(vec_mergel(reg8,  reg10));
+          reg18 = reinterpret_cast<__vector signed long long>(vec_mergeh(reg12, reg14));
+          reg19 = reinterpret_cast<__vector signed long long>(vec_mergel(reg12, reg14));
+          reg20 = reinterpret_cast<__vector signed long long>(vec_mergeh(reg9,  reg11));
+          reg21 = reinterpret_cast<__vector signed long long>(vec_mergel(reg9,  reg11));
+          reg22 = reinterpret_cast<__vector signed long long>(vec_mergeh(reg13, reg15));
+          reg23 = reinterpret_cast<__vector signed long long>(vec_mergel(reg13, reg15));
 
           reg24 = vec_perm(reg16, reg18, perm_merge_long_low);
           reg25 = vec_perm(reg16, reg18, perm_merge_long_high);
@@ -701,12 +702,12 @@ inline auto v_mask_gt(VECTOR_SHORT const lhs, VECTOR_SHORT const rhs) -> unsigne
      obtain from movemask: compare, then gather one bit per byte with the
      byte-permute. vec_bperm leaves the 16 gathered bits in lane 4. */
   static constexpr unsigned int result_lane = 4U;
-  auto const comparison = (__vector unsigned char) vec_cmpgt(lhs, rhs);
+  auto const comparison = reinterpret_cast<__vector unsigned char>(vec_cmpgt(lhs, rhs));
   /* Handle differences between GNU and IBM compilers */
 #ifdef __IBMCPP__
-  auto const bits = (__vector unsigned short) vec_bperm(comparison, perm);
+  auto const bits = reinterpret_cast<__vector unsigned short>(vec_bperm(comparison, perm));
 #else
-  auto const bits = (__vector unsigned short) vec_vbpermq(comparison, perm);
+  auto const bits = reinterpret_cast<__vector unsigned short>(vec_vbpermq(comparison, perm));
 #endif
   return bits[result_lane];
 }

@@ -210,10 +210,7 @@ else ifdef COVERAGE
   LIBS += -lgcov
 endif
 
-# Extra warnings, debug builds only.  -Wold-style-cast is verified clean on
-# x86_64; the __PPC__ and __aarch64__ SIMD paths in core/align_simd.cpp keep
-# some C-style casts, because AltiVec vector-value reinterpretations have no
-# portable C++ named-cast equivalent.
+# Extra warnings, debug builds only.
 ifdef DEBUG
   WARN_C   := -Wcast-align -Wdouble-promotion -Wfloat-equal \
               -Wformat=2 -Wuninitialized -Wunused -Wunused-macros -Wvla \
