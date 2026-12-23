@@ -146,7 +146,7 @@ public:
       fprint(stderr, "%\n");
     }
     next_threshold_ = calculate_next_threshold();
-  };
+  }
 
   auto update() -> void {
     ++counter_;
@@ -179,18 +179,18 @@ private:
   auto check_if_visible() const -> bool {
     return (not is_quiet_)
       and (not no_progress_);
-  };
+  }
 
   auto calculate_percentage() const -> std::uint64_t {
     if (max_size_ == 0) { return 0; }  // when reading from a pipe
     return counter_ * one_hundred_percent / max_size_;
-  };
+  }
 
   auto calculate_next_threshold() const -> std::uint64_t {
     static constexpr auto nighty_nine_percent = 99UL;
     return (((current_percentage_ + 1) * max_size_) + nighty_nine_percent) /
       one_hundred_percent;
-  };
+  }
 
   auto done() const -> void {
     if (is_quiet_) { return; }
